@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101620">
+<title>여기펜 — 화면 필기 시안</title>
+<style>
+  :root {
+    --ink:#162236; --dark:#161f2d; --dock:#111b2a; --edge:#354255;
+    --mint:#82f2d0; --paper:#fcfdff; --muted:#abb9ca; --bar:60px;
+    font:16px/1.55 "Segoe UI Variable Text","Segoe UI","Malgun Gothic",sans-serif;
+    color:var(--ink); background:var(--dark);
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; height:100dvh; display:grid; grid-template-rows:var(--bar) 1fr; overflow:hidden; }
+  button { display:inline-flex; align-items:center; justify-content:center; gap:8px; background:none;
+    padding:0; border:0; border-radius:7px; color:inherit; font:inherit; cursor:pointer; user-select:none;
+    -webkit-tap-highlight-color:transparent; transition:color .14s,background-color .14s,box-shadow .14s; }
+  button:hover { background-color:#ffffff15; }
+  button:active { background-color:#ffffff24; }
+  button:focus-visible, summary:focus-visible { outline:3px solid #58a4ff; outline-offset:2px; }
+  button:disabled { opacity:.36; cursor:default; background:transparent; }
+  [hidden] { display:none!important; }
+  ::selection { color:#092a27; background:var(--mint); }
+  svg { width:1.35em; height:1.35em; stroke:currentColor; stroke-width:1.8; fill:none;
+    stroke-linecap:round; stroke-linejoin:round; flex:none; display:block; pointer-events:none; }
+  .flex { display:flex; align-items:center; }
+  .top { justify-content:space-between; gap:8px; background:#101722; color:#f4f8fd; padding:0 22px;
+    position:relative; z-index:4; user-select:none; }
+  .brand { gap:10px; white-space:nowrap; }
+  .brand svg { width:34px; height:34px; color:var(--mint); }
+  h1 { font-size:20px; margin:0; font-weight:750; letter-spacing:-.03em; }
+  .brand span { color:var(--muted); font-size:13px; display:flex; align-items:center; gap:16px; margin-left:6px; }
+  .brand span:before,.divider { content:""; height:18px; width:1px; background:var(--edge); }
+  .extras { color:#e1e9f3; gap:5px; }
+  .extras button { font-size:14px; height:38px; padding:0 12px; font-weight:550; }
+  .extras .divider { margin:0 6px; }
+  .extras button:last-child { width:38px; padding:0; }
+  .extras svg { width:18px; height:18px; }
+  #stage { position:relative; min-height:0; isolation:isolate; overflow:hidden; }
+  #sample { display:grid; grid-template-columns:53fr 47fr; position:absolute; inset:0; }
+  .app { min-width:0; display:grid; grid-template-rows:48px 1fr; }
+  .appbar { gap:10px; padding:0 28px; font-size:14px; font-weight:600; user-select:none; }
+  .editor { background:#1b2433; color:#e4edf8; }
+  .editor .appbar { background:#222e3f; color:#deebf8; }
+  .language { width:21px; height:21px; border-radius:4px; background:#ffdc6c; color:#3a3018;
+    font:bold 13px/1 "Segoe UI",sans-serif; display:flex; align-items:flex-end; justify-content:flex-end; padding:3px; }
+  .appbar .tail { margin-left:auto; color:#adc0d7; font-size:13px; font-weight:400; }
+  .appbar .tail svg { width:16px; margin-right:7px; }
+  .codearea,.previewarea { display:flex; align-items:center; padding-bottom:clamp(84px,13vh,152px); min-height:0; }
+  .codearea { padding-inline:4% 1%; }
+  .code { list-style:none; margin:0; width:100%; font:21px/1.87 "Cascadia Mono",Consolas,monospace;
+    font-variant-ligatures:none; padding:0; counter-reset:row; }
+  .code li { white-space:pre; display:flex; align-items:center; height:1.87em; }
+  .code li:before { content:counter(row); counter-increment:row; color:#8294aa; font-size:.77em; width:2.4ch;
+    margin-right:2.4ch; text-align:right; font-variant-numeric:tabular-nums; user-select:none; }
+  .code .comment { color:#b0bfd1; font: .87em/1.5 "Malgun Gothic",sans-serif; }
+  .kw { color:#cfabff; } .num { color:#72e6c8; } .name { color:#85caff; } .param { color:#ffd49f; }
+  .bracket { color:#eac985; }
+  #compare { color:#fff; width:2.2ch; margin-inline:.58ch; height:1.25em; font-weight:600; }
+  body[data-tool="cursor"] #compare,body[data-tool="idle"] #compare { background:#213e47; outline:1px dashed var(--mint); }
+  body #compare:enabled:hover { color:#102d29; background:var(--mint); }
+  .preview { background:var(--paper); }
+  .preview .appbar { background:#e9edf4; color:#485972; font-size:14px; }
+  .preview .appbar svg { width:19px; }
+  .previewarea { justify-content:center; }
+  .summary { width:76%; max-width:575px; font-size:19px; letter-spacing:-.02em; }
+  h2 { font-size:29px; line-height:1.3; font-weight:750; margin:0 0 1.2em; letter-spacing:-.035em; }
+  .money { display:flex; align-items:center; justify-content:space-between; margin-top:1.1em; min-height:2.2em;
+    color:#44536a; font-weight:500; font-variant-numeric:tabular-nums; gap:4px; }
+  .money b { font-size:1.15em; color:#192436; font-weight:600; letter-spacing:-.01em; }
+  .total { margin-top:1.36em; padding-top:1.45em; border-top:1px solid #d7dfe8; color:#192436; font-weight:700; }
+  .total b { font-size:1.65em; font-weight:750; letter-spacing:-.03em; }
+  .adjust { gap:12px; }
+  .adjust button { width:31px; height:31px; color:#42546b; background:#f1f4f9; border:1px solid #dbe2ed; }
+  .adjust button:hover:enabled { color:#125747; background:#d0f5ea; border-color:#78cdb8; }
+  .adjust svg { width:17px; height:17px; }
+  .note { padding:17px 0 0; gap:9px; color:#447065; font-size:15px; font-weight:500; }
+  .note svg { width:21px; height:21px; }
+  #fee.free { color:#08745c; }
+  #photo { position:absolute; inset:0; background:#202936; }
+  #photo img { width:100%; height:100%; display:block; object-fit:contain; }
+  #ink { position:absolute; inset:0; display:block; width:100%; height:100%; touch-action:none; cursor:crosshair; }
+  [data-tool="cursor"] #ink,[data-tool="idle"] #ink { pointer-events:none; }
+  [data-tool="eraser"] #ink { cursor:cell; }
+  #rack { position:absolute; inset:auto 0 26px; margin:auto; width:max-content; max-width:calc(100% - 16px);
+    z-index:2; touch-action:none; user-select:none; }
+  .dock { position:relative; display:flex; gap:9px; padding:9px 11px 9px 5px; align-items:center; justify-content:center;
+    background:var(--dock); color:#e8f0f9; border-radius:17px;
+    box-shadow:0 14px 35px #00000036,0 3px 8px #00000025,inset 0 0 0 1px #ffffff29; }
+  .buttons { display:flex; gap:2px; align-items:center; }
+  .dock button { width:43px; height:44px; border-radius:9px; }
+  .dock button svg { width:23px; height:23px; }
+  .dock .divider { height:26px; flex:none; }
+  #grip { width:23px; height:44px; display:grid; place-items:center; color:#8599b2; cursor:grab; touch-action:none; }
+  #grip:active { color:var(--mint); cursor:grabbing; }
+  [data-mode][aria-pressed="true"] { color:var(--mint); background:#1d403f; box-shadow:inset 0 0 0 1.5px #72debe; }
+  .colors { gap:0; }
+  .colors .swatch { width:34px; }
+  .swatch:before { content:""; display:block; background:var(--color); width:20px; height:20px; border-radius:50%; }
+  .swatch[aria-pressed=true]:before { outline:2px solid #fff; outline-offset:3px; }
+  button#size { width:38px; gap:4px; }
+  #size i { display:block; width:7px; height:7px; color:#ebf3ff; background:currentColor; border-radius:50%; }
+  #size[aria-pressed=true] i { width:13px; height:13px; color:var(--mint); }
+  #size svg { width:13px; height:13px; }
+  #clear:enabled:hover,#finish:hover { background:#452837; color:#ffb6b5; }
+  .dock #finish { gap:9px; width:auto; padding:0 10px; font-size:14px; font-weight:550; white-space:nowrap; }
+  #finish svg { display:none; }
+  kbd { font:500 12px/1.7 "Segoe UI",sans-serif; padding:0 6px; background:#2c394b; border-radius:4px; color:#dfe8f5; }
+  #compact { padding:6px 8px; }
+  #compact #open { width:auto; color:var(--mint); gap:8px; font-weight:650; padding:0 14px; font-size:15px; }
+  #hint,#tip { position:absolute; z-index:5; pointer-events:none; background:#0d1724; color:#f1f7ff;
+    font-size:13px; box-shadow:0 4px 16px #00000028; border-radius:8px; padding:8px 12px; width:max-content;
+    max-width:calc(100% - 16px); text-align:center; word-break:keep-all; }
+  #hint { opacity:0; transition:opacity .18s; }
+  #hint.show { opacity:1; }
+  #tip kbd { margin-left:8px; }
+  #help { position:absolute; right:20px; top:calc(100% + 9px); color:#172437; background:white; padding:22px;
+    width:min(360px,calc(100vw - 24px)); max-height:calc(100dvh - var(--bar) - 24px); overflow:auto;
+    box-shadow:0 14px 50px #00000034,0 2px 7px #00000020; border-radius:14px; font-size:14px; word-break:keep-all; }
+  #help h2 { font-size:18px; margin:0; }
+  #help .flex { justify-content:space-between; }
+  #help p { font-size:14px; margin:16px 0 0; }
+  #help dl { margin:14px 0 0; display:grid; grid-template-columns:1fr auto; gap:9px; }
+  #help dd { margin:0; text-align:right; }
+  #help kbd { background:#edf1f6; color:#344764; font-size:13px; }
+  #help button { width:32px; height:32px; margin:-5px -5px -5px 0; }
+  #help button:hover { background:#e9edf4; }
+  #help .scope { border-top:1px solid #e2e8ee; padding-top:14px; color:#51617a; font-size:13px; }
+  @media (min-width:1550px) {
+    .code { font-size:24px; } .summary { font-size:22px; } h2 { font-size:34px; }
+    .note { font-size:17px; }
+  }
+  @media (max-width:1250px),(max-height:795px) {
+    .code { font-size:18px; } .summary { font-size:17px; } h2 { font-size:26px; }
+  }
+  @media (max-width:1050px),(max-height:690px) {
+    .code { font-size:16px; } .summary { width:81%; font-size:16px; }
+    .adjust { gap:7px; } .note { font-size:14px; }
+    .dock { gap:5px; } .dock button { width:38px; }
+  }
+  @media (max-width:920px) {
+    .code { font-size:14px; } .codearea { padding-left:2%; } .code li:before { margin-right:1.45ch; }
+    .summary { width:80%; } .appbar { padding:0 18px; }
+    .extras button { padding:0 8px; }
+    .dock,.buttons { gap:2px; } .dock button { width:35px; } .divider { margin:0 2px; }
+    .dock #finish { padding:0 6px; } #finish kbd { display:none; }
+  }
+  @media (max-width:790px) {
+    :root { --bar:52px; } .top { padding:0 12px; }
+    .extras button { min-width:34px; padding:0 7px; }
+    .extras .divider,.extras button span { display:none; } .extras { gap:0; }
+    #sample { grid-template-columns:1fr; grid-template-rows:minmax(0,1fr) minmax(0,1fr); padding-bottom:0; }
+    .app { grid-template-rows:34px minmax(0,1fr); }
+    .appbar { font-size:13px; } .appbar .language { font-size:11px; height:17px; width:17px; padding:2px; }
+    .codearea { padding:0 14px; justify-content:center; }
+    .code { max-width:480px; font-size:16px; line-height:1.56; } .code li { height:1.56em; }
+    .previewarea { padding:0 0 111px; }
+    .summary { width:calc(100% - 68px); max-width:490px; }
+    .code .assignment { display:none; }
+    .money { margin-top:.55em; } .total { padding-top:.65em; }
+    .note { font-size:13px; padding-top:8px; }
+    .summary h2,.code .blank { display:none; }
+    #rack { bottom:12px; }
+    #palette { display:grid; grid-template-columns:auto auto 1fr auto; column-gap:3px; row-gap:2px; padding:6px 8px; }
+    #grip { grid-column:1; grid-row:1; width:22px; }
+    #palette .tools { grid-column:2 / 5; grid-row:1; justify-content:space-between; }
+    #palette .colors { grid-column:1 / 3; grid-row:2; }
+    #palette .edits { grid-column:3; grid-row:2; }
+    #palette #finish { grid-column:4; grid-row:2; }
+    #palette .divider,#finish span { display:none; }
+    #finish svg { display:block; }
+    .dock button { height:42px; width:40px; }
+    #grip { height:42px; } .dock #finish { width:38px; }
+    .dock button svg { width:21px; height:21px; }
+  }
+  @media (max-width:485px) {
+    .brand { gap:5px; } .brand span { margin-left:3px; font-size:11px; gap:8px; }
+    h1 { font-size:17px; } .brand svg { width:26px; } #help { right:12px; }
+    .code { font-size:15px; } .codearea { padding:0 5px; }
+    .code li:before { margin-right:1.3ch; } .summary { font-size:15px; }
+  }
+  @media (max-width:380px) {
+    .brand span,.appbar .tail { display:none; }
+    .code { font-size:13px; } .summary { width:calc(100% - 55px); }
+    .dock button,.dock #finish { width:34px; } .colors .swatch,#size { width:32px; }
+    .dock button svg { width:19px; }
+  }
+  @media (max-height:760px) and (max-width:790px) {
+    .code { font-size:13px; } .code li { height:1.5em; } .summary { font-size:14px; }
+    .note { padding-top:5px; } .money { min-height:1.8em; }
+    .adjust button { height:27px; width:27px; }
+  }
+  @media (max-height:620px) {
+    :root { --bar:46px; }
+    #rack { bottom:8px; } .app { grid-template-rows:34px 1fr; }
+    .code { font-size:14px; line-height:1.5; } .code li { height:1.5em; }
+    .summary h2 { font-size:21px; margin-bottom:.5em; } .money { margin-top:.5em; } .total{ padding-top:.8em; }
+  }
+  @media (max-height:620px) and (max-width:790px) {
+    #sample { grid-template-columns:53fr 47fr; grid-template-rows:auto; }
+    .codearea,.previewarea { padding:0 0 104px; } .code { font-size:12px; }
+    .appbar .tail, .note, .code .secondary { display:none; }
+    .summary { font-size:13px; } .money { margin-top:.4em; }
+    .total b { font-size:1.25em; } .adjust { gap:3px; }
+  }
+  @media (max-width:580px) and (max-height:620px) {
+    #sample { grid-template-columns:auto; grid-template-rows:42% 58%; }
+    .app { grid-template-rows:auto; } .appbar { display:none; }
+    .codearea { padding:0; } .code { width:275px; }
+  }
+  @media (prefers-reduced-motion:reduce) { * { transition:none!important; } }
+</style>
+</head>
+<body data-tool="pen">
+<svg aria-hidden="true" style="display:none" xmlns="http://www.w3.org/2000/svg">
+  <symbol viewBox="0 0 24 24" id="i-pen"><path d="m16.5 3.5 4 4M3 21l4.6-1 13-13q1.6-1.6-.4-3.6l-.7-.7q-1.7-1.5-3.3.1L3.9 15.6 3 21Z M4.4 15.7l4 4"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-cursor"><path d="M5 3 20 13l-7 .9-3.6 6.2L5 3Z M13 14l4.5 7.2"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-quick"><path d="M3 19c4.5-6.6 8.9 4.8 14-3.5M6 5l1 3m-5 4 3 .5M13 3l-1.4 3.2"/><circle cx="18.5" cy="11.8" r="3.5"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-marker"><path d="m14.6 3.2 6.3 6.3-9.4 9.4-6.3-6.3 9.4-9.4ZM6.9 14.5l-3.3 3.4 2.6 2.6 3.5-3.3M2 21h8m3-15 5.7 5.7"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-arrow"><path d="M4 20 20 4M7 4h13v13"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-rect"><rect x="3" y="4.5" width="18" height="15" rx="1.8"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-eraser"><path d="M9 20H7l-4.2-4.2a1.5 1.5 0 0 1 0-2.1l10-10a2 2 0 0 1 2.7 0l5.1 5.1a1.7 1.7 0 0 1 0 2.5L12 20H9ZM7.2 9.4l7.5 7.5M10 20h11"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-undo"><path d="m9 5-6 6 6 6M4 11h9a7 7 0 0 1 7 7v1"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-redo"><path d="m15 5 6 6-6 6m5-6h-9a7 7 0 0 0-7 7v1"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-clear"><path d="M3 6h18M9 6V3h6v3M5.5 6l1 14a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-close"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-image"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.5-4.5L6 21"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-help"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 4.8 2.5c-1.2.8-1.8 1.1-1.8 2.5m0 3h.01"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-full"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5m11 5h5v-5"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-small"><path d="M4 9h5V4m6 0v5h5M9 20v-5H4m11 5v-5h5"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-restore"><path d="M4 5v5h5M4 10a8.3 8.3 0 1 1 .5 6.3"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-truck"><path d="M4 17H2V5h13v12h-5m5-9h4l3 5v4h-1m-4 0h-2m-9 0h-2"/><circle cx="8" cy="17" r="2.5"/><circle cx="19" cy="17" r="2.5"/></symbol>
+  <symbol viewBox="0 0 24 24" id="i-screen"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M3 9h18m-14-2.5h.01m3 0h.01"/></symbol>
+</svg>
+<header class="top flex">
+  <div class="brand flex">
+    <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M3 23c0 4 5.2 5.5 11.5 4 6.5-1.5 12.6-5.7 11.5-9.3-.6-2-4.8-2.5-9-1.7S6.7 19.6 7 23.1c.5 4.9 11.2 7.6 21.7 6.5" stroke-width="2.9"/><path d="m13.4 21 3.4-8L28 1.8a2 2 0 0 1 3 0l2.5 2.5a2 2 0 0 1 0 2.8L22.4 18.3 13.4 21Z" fill="#82f2d0" stroke="#101722" stroke-width="1.2"/><path d="m26 4.3 5.2 5.2M17 13l5 5" stroke="#101722" stroke-width="1.5"/></svg>
+    <h1>여기펜</h1><span>화면 필기 시안</span>
+  </div>
+  <nav class="extras flex" aria-label="시안 보기">
+    <button id="upload" aria-label="이미지 열기" title="내 이미지를 배경으로 열기"><svg><use href="#i-image"/></svg><span>이미지 열기</span></button>
+    <input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+    <button id="reset" aria-label="예시 복원" title="코드와 예시 필기로 돌아가기"><svg><use href="#i-restore"/></svg><span>예시 복원</span></button>
+    <span class="divider"></span>
+    <button id="guide" aria-label="사용법" aria-haspopup="dialog" aria-expanded="false" aria-controls="help"><svg><use href="#i-help"/></svg><span>사용법</span></button>
+    <button id="full" aria-label="전체 화면" title="전체 화면"><svg><use href="#i-full"/></svg></button>
+  </nav>
+  <aside id="help" role="dialog" aria-labelledby="help-title" hidden>
+    <div class="flex"><h2 id="help-title">여기펜 사용법</h2><button id="closeHelp" aria-label="사용법 닫기"><svg><use href="#i-close"/></svg></button></div>
+    <p>펜으로 설명할 부분을 그려 보세요. 도구 막대 왼쪽 손잡이를 끌면 위치를 옮길 수 있어요.</p>
+    <p><b>커서</b>를 선택한 뒤 코드의 <b>&gt;</b>를 누르면 조건이 바뀝니다. 주문 금액도 조절해 보세요.</p>
+    <p><b>한 번 짚기</b>는 한 획 후 바로 클릭할 수 있고 3초 뒤 표시가 사라집니다.</p>
+    <dl>
+      <dt>한 번 짚기</dt><dd><kbd>Ctrl + Alt + Q</kbd></dd>
+      <dt>연속 필기 시작 또는 끝내기</dt><dd><kbd>Ctrl + Alt + W</kbd></dd>
+      <dt>커서로 전환</dt><dd><kbd>V</kbd></dd>
+      <dt>실행 취소와 다시 실행</dt><dd><kbd>Ctrl + Z / Y</kbd></dd>
+      <dt>필기를 지우고 끝내기</dt><dd><kbd>Esc</kbd></dd>
+    </dl>
+    <p class="scope">이 HTML 시안은 현재 탭 안에서만 작동합니다. 이미지를 열거나 예시를 복원하면 현재 필기를 지웁니다. 이미지는 이 기기에서만 열립니다.</p>
+  </aside>
+</header>
+<main id="stage" aria-label="멘토링 화면 예시">
+  <div id="sample">
+    <section class="editor app" aria-label="배송비 계산 코드">
+      <div class="appbar flex"><span class="language">JS</span>shipping.js<span class="tail flex"><svg viewBox="0 0 24 24"><path d="M7 4v10a4 4 0 0 0 4 4h2a4 4 0 0 0 4-4V9"/><circle cx="17" cy="6" r="3"/><circle cx="7" cy="18" r="3" fill="#222e3f"/></svg>main</span></div>
+      <div class="codearea">
+        <ol class="code">
+          <li class="secondary"><span class="comment">// <span id="rule">50,000원 이상</span> 구매 시 무료 배송</span></li>
+          <li class="secondary"><span><span class="kw">const</span> total = <span id="raw" class="num">50000</span>;</span></li>
+          <li><span><span class="kw">const</span> limit = <span class="num">50000</span>;</span></li>
+          <li class="blank"></li>
+          <li><span><span class="kw">function</span> <span class="name">shippingFee</span>(<span class="param">amount</span>) <span class="bracket">{</span></span></li>
+          <li><span>  <span class="kw">if</span> (amount <button id="compare" aria-label="무료 배송 조건을 이상으로 변경" title="누르면 초과와 이상을 바꿉니다">&gt;</button> limit) <span class="bracket">{</span></span></li>
+          <li><span>    <span class="kw">return</span> <span class="num">0</span>;</span></li>
+          <li><span>  <span class="bracket">}</span></span></li>
+          <li><span>  <span class="kw">return</span> <span class="num">3000</span>;</span></li>
+          <li><span class="bracket">}</span></li>
+          <li class="blank"></li>
+          <li class="secondary"><span><span class="assignment"><span class="kw">const</span> fee = </span><span class="name">shippingFee</span>(total);</span></li>
+        </ol>
+      </div>
+    </section>
+    <section class="preview app" aria-label="주문 미리보기">
+      <div class="appbar flex"><svg><use href="#i-screen"/></svg>주문 미리보기</div>
+      <div class="previewarea">
+        <div class="summary" aria-live="polite">
+          <h2>결제 정보</h2>
+          <div class="money"><span>상품 금액</span><div class="adjust flex">
+            <button id="minus" aria-label="상품 금액 1,000원 줄이기"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
+            <button id="plus" aria-label="상품 금액 1,000원 늘리기"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></svg></button>
+            <b id="price">50,000원</b></div></div>
+          <div class="money"><span id="shipping">배송비</span><b id="fee">3,000원</b></div>
+          <div class="money total"><span>총 결제 금액</span><b id="total">53,000원</b></div>
+          <div class="note flex"><svg><use href="#i-truck"/></svg>50,000원 이상 구매 시 무료 배송</div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <div id="photo" hidden></div>
+  <canvas id="ink" aria-label="예시 화면에 필기하기"></canvas>
+  <div id="rack">
+    <div class="dock" id="palette" role="group" aria-label="필기 도구">
+      <div id="grip" title="도구 막대 이동" aria-label="도구 막대 이동">
+        <svg viewBox="0 0 16 24" fill="currentColor" style="width:16px;height:24px;stroke:none;fill:currentColor" aria-hidden="true">
+          <circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="1.6"/><circle cx="4" cy="12" r="1.6"/><circle cx="11" cy="12" r="1.6"/><circle cx="4" cy="19" r="1.6"/><circle cx="11" cy="19" r="1.6"/>
+        </svg>
+      </div>
+      <div class="tools buttons">
+        <button data-mode="cursor" data-key="V" aria-label="커서"><svg><use href="#i-cursor"/></svg></button>
+        <button data-mode="quick" data-key="Ctrl Alt Q" aria-label="한 번 짚기"><svg><use href="#i-quick"/></svg></button>
+        <button data-mode="pen" data-key="P" aria-label="펜"><svg><use href="#i-pen"/></svg></button>
+        <button data-mode="marker" data-key="H" aria-label="형광펜"><svg><use href="#i-marker"/></svg></button>
+        <button data-mode="arrow" data-key="A" aria-label="화살표"><svg><use href="#i-arrow"/></svg></button>
+        <button data-mode="rect" data-key="R" aria-label="사각형"><svg><use href="#i-rect"/></svg></button>
+        <button data-mode="eraser" data-key="E" aria-label="한 획 지우개"><svg><use href="#i-eraser"/></svg></button>
+      </div>
+      <span class="divider"></span>
+      <div class="colors buttons">
+        <button class="swatch" style="--color:#ff514b" aria-label="빨강" data-key="1"></button>
+        <button class="swatch" style="--color:#439cfc" aria-label="파랑" data-key="2"></button>
+        <button class="swatch" style="--color:#ffce39" aria-label="노랑" data-key="3"></button>
+        <button id="size" aria-label="굵게 그리기" data-key="B" aria-pressed="false"><i></i><svg viewBox="0 0 14 14"><path d="m4 5 3-3 3 3m-6 4 3 3 3-3"/></svg></button>
+      </div>
+      <span class="divider"></span>
+      <div class="edits buttons">
+        <button id="undo" aria-label="실행 취소" data-key="Ctrl Z"><svg><use href="#i-undo"/></svg></button>
+        <button id="redo" aria-label="다시 실행" data-key="Ctrl Y"><svg><use href="#i-redo"/></svg></button>
+        <button id="clear" aria-label="모두 지우기" data-key="Del"><svg><use href="#i-clear"/></svg></button>
+      </div>
+      <span class="divider"></span>
+      <button id="finish" aria-label="필기 끝내기"><svg><use href="#i-close"/></svg><span>끝내기</span><kbd>Esc</kbd></button>
+    </div>
+    <div id="compact" class="dock" role="group" aria-label="필기 시작" hidden>
+      <button id="poke" aria-label="한 번 짚기" data-key="Ctrl Alt Q"><svg><use href="#i-quick"/></svg></button>
+      <span class="divider"></span>
+      <button id="open" data-key="Ctrl Alt W" aria-label="연속 필기"><svg><use href="#i-pen"/></svg>필기 시작</button>
+    </div>
+  </div>
+  <div id="hint" role="status" aria-live="polite"></div>
+  <div id="tip" aria-hidden="true" hidden></div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const stage = $('stage'), rack = $('rack'), ink = $('ink'), ctx = ink.getContext('2d');
+const choices = [...document.querySelectorAll('[data-mode]')];
+const swatches = [...document.querySelectorAll('.swatch')];
+const narrow = matchMedia('(max-width:790px)');
+const reducedMotion = matchMedia('(prefers-reduced-motion:reduce)');
+const clamp = (n,low,high) => Math.max(low,Math.min(n,high));
+const won = n => n.toLocaleString('ko-KR') + '원';
+let amount = 50000, inclusive = false;
+function calculate() {
+  const fee = (inclusive ? amount >= 50000 : amount > 50000) ? 0 : 3000;
+  $('compare').textContent = inclusive ? '>=' : '>';
+  $('compare').setAttribute('aria-label','무료 배송 조건을 ' + (inclusive ? '초과로' : '이상으로') + ' 변경');
+  $('raw').textContent = amount;
+  $('price').textContent = won(amount);
+  $('fee').textContent = fee ? won(fee) : '0원';
+  $('fee').classList.toggle('free',!fee);
+  $('total').textContent = won(amount+fee);
+  $('minus').disabled = amount <= 1000;
+  $('plus').disabled = amount >= 99000;
+}
+$('compare').onclick = () => { inclusive = !inclusive; calculate(); };
+$('minus').onclick = () => { amount -= 1000; calculate(); };
+$('plus').onclick = () => { amount += 1000; calculate(); };
+
+let width, height, ratio, tool = 'pen', colorIndex = 0, heavy = false;
+let strokes = [], back = [], forward = [], pending = null, flashes = [], quickExit = 'cursor';
+let hintTimer, tipTimer, rackDrag, frameId, expiry, userMoved = false;
+const isControl = () => tool === 'cursor' || tool === 'idle';
+const swatch = i => swatches[i].style.getPropertyValue('--color');
+const strokeWidth = () => tool === 'marker' ? (heavy ? 33 : 20) : (heavy ? 8 : 4);
+function controls() {
+  $('undo').disabled = !back.length;
+  $('redo').disabled = !forward.length;
+  $('clear').disabled = !(strokes.length || flashes.length);
+}
+function positionNotice(el,anchor) {
+  const rect = anchor.getBoundingClientRect(), box = stage.getBoundingClientRect();
+  const x = rect.left - box.left + (rect.width-el.offsetWidth)/2;
+  const above = rect.top-box.top-el.offsetHeight-10;
+  el.style.left = clamp(x,8,stage.clientWidth-el.offsetWidth-8) + 'px';
+  el.style.top = (above < 5 ? rect.bottom-box.top+9 : above) + 'px';
+}
+function hideTip() {
+  clearTimeout(tipTimer);
+  $('tip').hidden = true;
+}
+function tell(text, delay = 2400) {
+  hideTip();
+  clearTimeout(hintTimer);
+  $('hint').textContent = text;
+  positionNotice($('hint'),rack.hidden ? stage : rack);
+  if (rack.hidden) $('hint').style.top = '16px';
+  $('hint').classList.add('show');
+  hintTimer = setTimeout(()=> $('hint').classList.remove('show'),delay);
+}
+for (const btn of rack.querySelectorAll('button')) {
+  function describe() {
+    hideTip();
+    if (btn.disabled || !btn.offsetWidth) return;
+    $('hint').classList.remove('show');
+    const tip = $('tip');
+    tip.textContent = btn.getAttribute('aria-label');
+    if (btn.dataset.key) {
+      const key = document.createElement('kbd');
+      key.textContent = btn.dataset.key; tip.append(key);
+    }
+    tip.hidden = false;
+    positionNotice(tip,btn);
+  }
+  btn.onpointerenter = e => { if (e.pointerType === 'mouse') tipTimer = setTimeout(describe,390); };
+  btn.onfocus = () => { if (btn.matches(':focus-visible')) describe(); };
+  btn.onpointerleave = btn.onblur = btn.onpointerdown = hideTip;
+}
+function moveRack(x,y) {
+  rack.style.inset = clamp(y,6,stage.clientHeight-rack.offsetHeight-6)+'px auto auto '+
+    clamp(x,6,stage.clientWidth-rack.offsetWidth-6)+'px';
+}
+$('grip').onpointerdown = e => {
+  if (e.button !== 0 || pending) return;
+  $('grip').setPointerCapture(e.pointerId);
+  rackDrag = {id:e.pointerId,x:e.clientX-rack.offsetLeft,y:e.clientY-rack.offsetTop};
+  $('hint').classList.remove('show'); hideTip();
+};
+$('grip').onpointermove = e => {
+  if (!rackDrag || rackDrag.id !== e.pointerId) return;
+  userMoved = true;
+  moveRack(e.clientX-rackDrag.x,e.clientY-rackDrag.y);
+};
+$('grip').onlostpointercapture = () => rackDrag = null;
+function select(mode, quiet=false) {
+  cancelStroke();
+  if (mode === 'quick' && tool !== 'quick') quickExit = tool === 'idle' ? 'idle' : 'cursor';
+  tool = mode;
+  document.body.dataset.tool = tool;
+  choices.forEach(b => b.setAttribute('aria-pressed',b.dataset.mode === mode));
+  $('sample').inert = !isControl();
+  $('palette').hidden = mode === 'idle';
+  $('compact').hidden = mode !== 'idle';
+  rack.hidden = mode === 'quick' && quickExit === 'idle';
+  $('finish').querySelector('kbd').hidden = mode === 'cursor';
+  if (!rack.hidden && userMoved) moveRack(rack.offsetLeft,rack.offsetTop);
+  $('hint').classList.remove('show'); hideTip();
+  if (mode === 'cursor' && !quiet) tell($('sample').hidden ?
+    '펜을 누르면 다시 그릴 수 있어요.' : '코드의 비교 기호나 금액 버튼을 눌러 보세요.',2800);
+  if (mode === 'quick') tell('다음 한 획은 3초 뒤 사라져요.');
+}
+function selectColor(i) {
+  colorIndex = i;
+  swatches.forEach((b,n) => b.setAttribute('aria-pressed',n === i));
+  if (tool === 'cursor' || tool === 'eraser') select('pen');
+}
+function resetInk() {
+  cancelStroke();
+  strokes=[]; back=[]; forward=[]; flashes=[]; clearTimeout(expiry); controls(); paint();
+}
+function finish() {
+  resetInk();
+  select('idle');
+}
+choices.forEach(btn => btn.onclick=()=>select(btn.dataset.mode));
+swatches.forEach((btn,i)=>btn.onclick=()=>selectColor(i));
+$('open').onclick = () => select('pen');
+$('poke').onclick = () => select('quick');
+$('finish').onclick = finish;
+$('size').onclick = () => {
+  heavy=!heavy;
+  $('size').setAttribute('aria-pressed',heavy);
+  tell(heavy?'굵은 선':'가는 선',1000);
+};
+function remember(prev) {
+  back.push(prev);
+  if (back.length > 80) back.shift();
+  forward=[];
+  controls();
+}
+function travel(from,to) {
+  cancelStroke();
+  if (!from.length) return;
+  to.push(strokes); strokes=from.pop(); controls(); paint();
+}
+$('undo').onclick = () => travel(back,forward);
+$('redo').onclick = () => travel(forward,back);
+$('clear').onclick = () => {
+  cancelStroke();
+  const previous=strokes;
+  flashes=[]; strokes=[];
+  if (previous.length) remember(previous);
+  controls(); paint();
+};
+
+// The example strokes use the same history and eraser as user annotations.
+function measure(id) {
+  const r = $(id).getBoundingClientRect(), s = stage.getBoundingClientRect();
+  return {x:r.x-s.x,y:r.y-s.y,w:r.width,h:r.height};
+}
+function examples() {
+  const op=measure('compare'), fee=measure('fee'), label=measure('shipping'), rule=measure('rule');
+  const small = narrow.matches;
+  const stacked = getComputedStyle($('sample')).gridTemplateColumns.split(' ').length===1;
+  const weight = small ? 3.1 : 4.7;
+  const x=op.x+op.w/2, y=op.y+op.h/2;
+  const rx=op.w/2+(small?6:9), ry=op.h/2+(small?4:7);
+  const red=swatch(0), demo={color:red,size:weight};
+  const loop=new Path2D();
+  loop.moveTo(x+rx*.5,y-ry*.88);
+  loop.bezierCurveTo(x-rx*.47,y-ry*1.39,x-rx*1.18,y-ry*.61,x-rx,y+ry*.18);
+  loop.bezierCurveTo(x-rx*.85,y+ry*1.17,x+rx*.77,y+ry*1.29,x+rx,y+ry*.13);
+  loop.bezierCurveTo(x+rx*1.17,y-ry*.72,x+rx*.45,y-ry*1.14,x-rx*.2,y-ry*.9);
+  const arrow=new Path2D();
+  const ax=x+rx*.86+4, ay=y+ry*.72+4;
+  arrow.moveTo(ax,ay);
+  if (stacked) {
+    const end=fee.x+fee.w+6, bottom=fee.y+fee.h*.52;
+    const bend=Math.min(width-8,end+36), middle=(ay+bottom)/2;
+    arrow.bezierCurveTo(ax+(bend-ax)*.74,ay+height*.037,bend,middle-89,bend,middle);
+    arrow.bezierCurveTo(bend,middle+39,bend+4,bottom-19,end,bottom);
+    arrowHead(arrow,end,bottom,Math.atan2(19,end-bend-4),13);
+  } else {
+    const end=label.x-(small?9:16), bottom=label.y+label.h*.55;
+    const bend=Math.min(height*.16,(end-ax)*.32);
+    const cx=end-(end-ax)*.28,cy=bottom+bend*.12;
+    arrow.bezierCurveTo(ax+(end-ax)*.28,ay+bend,cx,cy,end,bottom);
+    arrowHead(arrow,end,bottom,Math.atan2(bottom-cy,end-cx),small?17:26);
+  }
+  const under=new Path2D(), sy=fee.y+fee.h+4;
+  under.moveTo(fee.x-3,sy+2);
+  under.quadraticCurveTo(fee.x+fee.w*.53,sy-4,fee.x+fee.w+4,sy);
+  const mark=new Path2D();
+  mark.moveTo(rule.x-2,rule.y+rule.h*.6);
+  mark.lineTo(rule.x+rule.w+1,rule.y+rule.h*.5);
+  return {
+    mark:{path:mark,size:rule.h*.78,color:swatch(2),alpha:.28},
+    ring:{...demo,path:loop}, arrow:{...demo,path:arrow}, under:{...demo,path:under}
+  };
+}
+function arrowHead(path,x,y,angle,length) {
+  for (const dir of [-.49,.49]) {
+    path.moveTo(x,y);
+    path.lineTo(x-Math.cos(angle+dir)*length,y-Math.sin(angle+dir)*length);
+  }
+}
+function makePath(shape) {
+  const path = new Path2D();
+  const point = i => [shape.points[i][0]*width,shape.points[i][1]*height];
+  const [x,y] = point(0), n = shape.points.length;
+  const [ex,ey] = point(n-1);
+  path.moveTo(x,y);
+  if (n===1 || ((shape.type==='arrow' || shape.type==='rect') && Math.hypot(ex-x,ey-y)<2)) {
+    path.lineTo(x+.01,y);
+  } else if (shape.type==='rect') {
+    path.rect(x,y,ex-x,ey-y);
+  } else if (shape.type==='arrow') {
+    path.lineTo(ex,ey);
+    arrowHead(path,ex,ey,Math.atan2(ey-y,ex-x),Math.min(Math.hypot(ex-x,ey-y)*.43,shape.size*2+11));
+  } else {
+    for (let i=1;i<n-1;i++) {
+      const [cx,cy] = point(i), [nx,ny]=point(i+1);
+      path.quadraticCurveTo(cx,cy,(cx+nx)/2,(cy+ny)/2);
+    }
+    path.lineTo(ex,ey);
+  }
+  return path;
+}
+let samples={};
+function resolve(shape) {
+  if (shape.demo) return samples[shape.demo];
+  if (!shape.path) shape.path=makePath(shape);
+  return shape;
+}
+function draw(shape,opacity=1) {
+  const s=resolve(shape);
+  if (!s || !s.size) return;
+  ctx.strokeStyle=s.color;
+  ctx.lineWidth=s.size;
+  ctx.globalAlpha=(s.alpha??1)*opacity;
+  ctx.stroke(s.path);
+}
+function paint() {
+  cancelAnimationFrame(frameId);
+  clearTimeout(expiry);
+  ctx.clearRect(0,0,width,height);
+  strokes.forEach(s=>draw(s));
+  if (pending?.shape) draw(pending.shape);
+  if (!flashes.length) return;
+  const now=performance.now();
+  flashes=flashes.filter(s=>s.end>now);
+  if (!flashes.length) { controls(); return; }
+  const fade=reducedMotion.matches?0:350;
+  flashes.forEach(s=>draw(s,fade ? Math.min(1,(s.end-now)/fade) : 1));
+  const wait=flashes[0].end-now-fade;
+  if (wait>0) expiry=setTimeout(paint,wait);
+  else schedule();
+}
+function schedule() {
+  cancelAnimationFrame(frameId); frameId=requestAnimationFrame(paint);
+}
+function fit() {
+  cancelStroke();
+  width=stage.clientWidth; height=stage.clientHeight;
+  if (!width || !height) return;
+  ratio=window.devicePixelRatio || 1;
+  ink.width=Math.round(width*ratio); ink.height=Math.round(height*ratio);
+  ctx.setTransform(ratio,0,0,ratio,0,0); ctx.lineCap='round'; ctx.lineJoin='round';
+  if (!$('sample').hidden) samples=examples();
+  const all = new Set([...strokes,...back.flat(),...forward.flat(),...flashes]);
+  for (const s of all) if (!s.demo) s.path=null;
+  userMoved=false;
+  rack.style.removeProperty('inset');
+  $('hint').classList.remove('show'); hideTip(); paint();
+}
+function eraseAt(x,y) {
+  for (let i=strokes.length-1;i>=0;i--) {
+    const s=resolve(strokes[i]);
+    if (!s?.size) continue;
+    ctx.lineWidth=s.size+14;
+    if (ctx.isPointInStroke(s.path,x*ratio,y*ratio)) {
+      strokes.splice(i,1);
+      return;
+    }
+  }
+}
+function moveStroke(e) {
+  const box=ink.getBoundingClientRect();
+  const x=clamp(e.clientX-box.left,0,width),y=clamp(e.clientY-box.top,0,height);
+  if (!pending.shape) {
+    const last=pending.last??[x,y], count=Math.ceil(Math.hypot(x-last[0],y-last[1])/5)||1;
+    for (let i=1;i<=count;i++) eraseAt(last[0]+(x-last[0])*i/count,last[1]+(y-last[1])*i/count);
+    pending.last=[x,y];
+    return;
+  }
+  const shape=pending.shape, pts=shape.points, p=[x/width,y/height];
+  const prev=pts[pts.length-1];
+  if (prev && Math.hypot(x-prev[0]*width,y-prev[1]*height)<.55) return;
+  if ((tool==='arrow'||tool==='rect') && pts.length===2) pts[1]=p;
+  else pts.push(p);
+  shape.path=null;
+}
+function cancelStroke() {
+  if (!pending) return;
+  const {id,previous}=pending;
+  pending=null;
+  strokes=previous;
+  if (ink.hasPointerCapture(id)) ink.releasePointerCapture(id);
+  paint();
+}
+ink.onpointerdown=e=>{
+  if (e.button!==0 || !e.isPrimary || pending || isControl()) return;
+  e.preventDefault();
+  document.activeElement?.blur();
+  $('hint').classList.remove('show'); hideTip();
+  ink.setPointerCapture(e.pointerId);
+  pending={id:e.pointerId,previous:strokes};
+  if (tool==='eraser') strokes=strokes.slice();
+  else pending.shape={type:tool,color:swatch(colorIndex),size:strokeWidth(),alpha:tool==='marker' ? .38 : 1,points:[]};
+  moveStroke(e); schedule();
+};
+ink.onpointermove=e=>{
+  if (pending?.id!==e.pointerId) return;
+  const events=e.getCoalescedEvents?.();
+  if (events?.length) events.forEach(moveStroke);
+  else moveStroke(e);
+  schedule();
+};
+ink.onpointerup=e=>{
+  if (pending?.id!==e.pointerId) return;
+  moveStroke(e);
+  const {previous,shape}=pending;
+  pending=null;
+  if (tool==='quick') {
+    if (shape.points.length===1) shape.size=13;
+    shape.end=performance.now()+3000;
+    flashes.push(shape);
+    select(quickExit,true);
+  } else if (shape) {
+    strokes=strokes.concat(shape); remember(previous);
+  } else if (strokes.length!==previous.length) remember(previous);
+  controls(); paint();
+};
+ink.onpointercancel=ink.onlostpointercapture=e=>{ if (pending?.id===e.pointerId) cancelStroke(); };
+ink.oncontextmenu=e=>e.preventDefault();
+window.addEventListener('blur',cancelStroke);
+function guide(open,refocus=false) {
+  $('help').hidden=!open;
+  $('guide').setAttribute('aria-expanded',open);
+  if (open) $('closeHelp').focus();
+  else if (refocus) $('guide').focus();
+}
+$('guide').onclick=()=>guide($('help').hidden);
+$('closeHelp').onclick=()=>guide(false,true);
+document.addEventListener('pointerdown',e=>{
+  if (!$('help').hidden && !e.target.closest('#help,#guide')) guide(false);
+},true);
+let objectURL=null,openRequest=0;
+function unload() {
+  $('photo').hidden=true;
+  $('photo').replaceChildren();
+  if (objectURL) URL.revokeObjectURL(objectURL);
+  objectURL=null;
+}
+function restore() {
+  openRequest++;
+  unload();
+  $('sample').hidden=false;
+  amount=50000; inclusive=false; calculate();
+  resetInk();
+  strokes=['mark','ring','arrow','under'].map(demo=>({demo}));
+  heavy=false; $('size').setAttribute('aria-pressed',false);
+  select('pen',true); selectColor(0);
+  controls(); fit();
+}
+$('reset').onclick=restore;
+$('upload').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const file=e.target.files[0]; e.target.value='';
+  if (!file) return;
+  if (!['image/png','image/jpeg','image/webp'].includes(file.type)) {
+    tell('PNG, JPG, WebP 이미지를 골라 주세요.'); return;
+  }
+  const id=++openRequest, url=URL.createObjectURL(file);
+  const photo=new Image(); photo.src=url;
+  try {
+    await photo.decode();
+    if (id!==openRequest) { URL.revokeObjectURL(url); return; }
+    resetInk(); unload();
+    objectURL=url;
+    photo.alt='기기에서 연 필기 배경';
+    $('photo').replaceChildren(photo); $('photo').hidden=false;
+    $('sample').hidden=true;
+    select('pen'); fit();
+  } catch {
+    URL.revokeObjectURL(url);
+    if (id===openRequest) tell('이미지를 열지 못했어요. 다른 파일을 선택해 주세요.');
+  }
+};
+if (!document.fullscreenEnabled) $('full').hidden=true;
+$('full').onclick=async()=>{
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  } catch { tell('이 브라우저에서 전체 화면을 열 수 없어요.'); }
+};
+document.addEventListener('fullscreenchange',()=>{
+  const active=!!document.fullscreenElement;
+  $('full').title=active?'전체 화면 나가기':'전체 화면';
+  $('full').setAttribute('aria-label',$('full').title);
+  $('full').querySelector('use').setAttribute('href',active?'#i-small':'#i-full');
+});
+document.addEventListener('keydown',e=>{
+  if (e.isComposing || e.metaKey) return;
+  const k=e.code;
+  if (!$('help').hidden) {
+    if (k==='Escape') { e.preventDefault(); guide(false,true); }
+    return;
+  }
+  let action;
+  if (e.ctrlKey && e.altKey && !e.shiftKey) {
+    if (k==='KeyQ') action=()=>select('quick');
+    if (k==='KeyW') action=()=>tool==='idle'||tool==='quick'?select('pen'):finish();
+  } else if (isControl() || e.altKey) return;
+  else if (e.ctrlKey) {
+    if (k==='KeyZ') action=()=>$(e.shiftKey?'redo':'undo').click();
+    if (k==='KeyY') action=()=>$('redo').click();
+  } else if (k==='Escape') {
+    action=()=>tool==='quick'?select(quickExit,true):finish();
+  } else if (k==='Delete') action=()=>$('clear').click();
+  else if (k==='KeyB') action=()=>$('size').click();
+  else if (/^Digit[123]$/.test(k)) action=()=>selectColor(Number(k.at(-1))-1);
+  else {
+    const button=choices.find(btn=>'Key'+btn.dataset.key===k);
+    if (button) action=()=>button.click();
+  }
+  if (action) {
+    e.preventDefault();
+    if (!e.repeat) action();
+  }
+});
+restore();
+new ResizeObserver(fit).observe(stage);
+window.addEventListener('resize',fit);
+document.fonts.ready.then(fit);
+</script>
+</body>
+</html>
