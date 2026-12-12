@@ -1,0 +1,116 @@
+#![windows_subsystem = "windows"]
+
+mod board;
+mod capture;
+mod native;
+mod render;
+mod session;
+mod toolbar;
+
+use board::Tool;
+use native::*;
+use session::Session;
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::Com::*,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::{Error, Result},
+};
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        if let Err(err) = run() {
+            alert(&format!("여기펜을 실행할 수 없습니다.\n{err}"));
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    unsafe {
+        if let Ok(existing) = FindWindowW(INK_CLASS, None) {
+            return PostMessageW(Some(existing), START, WPARAM(0), LPARAM(0));
+        }
+        let ink = window(INK_CLASS, None)?;
+        let bar = window(BAR_CLASS, Some(ink))?;
+        let mut tray = Tray::new(ink)?;
+        if !tray.toggle_key || !tray.quick_key {
+            alert(
+                "다른 앱에서 단축키를 사용 중입니다. 알림 영역의 여기펜 아이콘으로도 시작할 수 있습니다.",
+            );
+        }
+        let mut active = Some(Session::new(ink, bar, Tool::Pen)?);
+        let mut msg = MSG::default();
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => return Err(Error::from_thread()),
+                0 => break,
+                _ => (),
+            }
+            let command = match msg.message {
+                WM_HOTKEY => msg.wParam.0 as i32,
+                START => 4,
+                TRAY => match msg.lParam.0 as u32 {
+                    WM_LBUTTONUP => 1,
+                    WM_RBUTTONUP => tray.menu(active.is_some())?,
+                    _ => 0,
+                },
+                READD_TRAY if msg.hwnd == ink => {
+                    tray.readd();
+                    continue;
+                }
+                RESET_DISPLAY if msg.hwnd == ink => {
+                    active = None;
+                    continue;
+                }
+                _ => 0,
+            };
+            match command {
+                1 if active.as_ref().is_some_and(|s| s.normal) => active = None,
+                1 | 4 => {
+                    if let Some(s) = &mut active {
+                        s.normal = true;
+                        s.select(Tool::Pen)?;
+                    } else {
+                        active = Some(Session::new(ink, bar, Tool::Pen)?);
+                    }
+                }
+                2 => {
+                    if let Some(s) = &mut active {
+                        s.select(Tool::Quick)?;
+                    } else {
+                        active = Some(Session::new(ink, bar, Tool::Quick)?);
+                    }
+                }
+                3 => break,
+                _ => {
+                    let handled = if let Some(s) = &mut active {
+                        s.process(&msg)?
+                    } else {
+                        false
+                    };
+                    if !handled {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+            if active.as_ref().is_some_and(|s| s.finished) {
+                active = None;
+            }
+            if active.is_none() && !tray.present {
+                break;
+            }
+        }
+        drop(active);
+        drop(tray);
+        let _ = DestroyWindow(ink);
+    }
+    Ok(())
+}

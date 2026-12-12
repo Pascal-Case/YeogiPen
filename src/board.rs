@@ -1,0 +1,294 @@
+use std::rc::Rc;
+pub use windows_numerics::Vector2 as Pt;
+
+pub const COLORS: [u32; 3] = [0xff514b, 0x3495ff, 0xffcd32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Cursor,
+    Quick,
+    Pen,
+    Marker,
+    Arrow,
+    Rect,
+    Text,
+    Move,
+    Eraser,
+}
+
+#[derive(Clone)]
+pub enum Shape {
+    Path(Rc<Vec<Pt>>),
+    Arrow(Pt, Pt),
+    Rect(Pt, Pt),
+    Text { value: Rc<str>, extent: Pt },
+}
+
+#[derive(Clone)]
+pub struct Element {
+    pub shape: Shape,
+    pub offset: Pt,
+    pub color: u32,
+    pub size: f32,
+    pub marker: bool,
+}
+
+pub fn arrow_head(a: Pt, b: Pt, size: f32) -> [Pt; 3] {
+    let delta = b - a;
+    let len = delta.length().max(0.01);
+    let tip = delta * ((size * 4.7).min(len * 0.48) / len);
+    let perp = Pt::new(-tip.Y, tip.X) * 0.5;
+    [b - tip + perp, b, b - tip - perp]
+}
+
+fn near(p: Pt, a: Pt, b: Pt, radius: f32) -> bool {
+    let ab = b - a;
+    let ap = p - a;
+    let t = ((ab.X * ap.X + ab.Y * ap.Y) / ab.length_squared().max(0.0001)).clamp(0., 1.);
+    (ap - ab * t).length_squared() <= radius * radius
+}
+
+impl Element {
+    pub fn hit(&self, point: Pt, slack: f32) -> bool {
+        let p = point - self.offset;
+        let r = self.size * 0.5 + slack;
+        let segment = |a, b| near(p, a, b, r);
+        match &self.shape {
+            Shape::Path(pts) => {
+                pts.windows(2).any(|s| segment(s[0], s[1]))
+                    || (pts.len() == 1 && segment(pts[0], pts[0]))
+            }
+            Shape::Arrow(a, b) => {
+                let [c, _, d] = arrow_head(*a, *b, self.size);
+                segment(*a, *b) || segment(c, *b) || segment(d, *b)
+            }
+            Shape::Rect(a, b) => {
+                let c = Pt::new(a.X, b.Y);
+                let d = Pt::new(b.X, a.Y);
+                segment(*a, c) || segment(c, *b) || segment(*b, d) || segment(d, *a)
+            }
+            Shape::Text { extent, .. } => {
+                p.X >= -slack && p.Y >= -slack && p.X <= extent.X + slack && p.Y <= extent.Y + slack
+            }
+        }
+    }
+}
+
+struct Gesture {
+    before: Vec<Element>,
+    start: Pt,
+    previous: Pt,
+    index: Option<usize>,
+    tool: Tool,
+    scale: f32,
+}
+
+// Paths and text are shared between snapshots. A drag creates just one undo entry.
+#[derive(Default)]
+pub struct Board {
+    pub items: Vec<Element>,
+    pub preview: Option<Element>,
+    drag: Option<Gesture>,
+    undo: Vec<Vec<Element>>,
+    redo: Vec<Vec<Element>>,
+}
+impl Board {
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    fn remember(&mut self, before: Vec<Element>) {
+        if self.undo.len() >= 64 {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
+        self.redo.clear();
+    }
+    pub fn undo(&mut self) {
+        self.cancel();
+        if let Some(last) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.items, last));
+        }
+    }
+    pub fn redo(&mut self) {
+        self.cancel();
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.items, next));
+        }
+    }
+    pub fn clear(&mut self) {
+        self.cancel();
+        if !self.items.is_empty() {
+            let prev = std::mem::take(&mut self.items);
+            self.remember(prev);
+        }
+    }
+    pub fn add_text(&mut self, origin: Pt, text: &str, size: f32, color: u32, extent: Pt) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.remember(self.items.clone());
+        self.items.push(Element {
+            shape: Shape::Text {
+                value: text.into(),
+                extent,
+            },
+            offset: origin,
+            color,
+            size,
+            marker: false,
+        });
+    }
+    fn pick(&self, p: Pt, scale: f32) -> Option<usize> {
+        self.items.iter().rposition(|s| s.hit(p, 5. * scale))
+    }
+    pub fn begin(&mut self, tool: Tool, p: Pt, color: u32, size: f32, scale: f32) {
+        self.cancel();
+        let before = self.items.clone();
+        let mut index = None;
+        match tool {
+            Tool::Move => {
+                index = self.pick(p, scale);
+                if index.is_none() {
+                    return;
+                }
+            }
+            Tool::Eraser => (),
+            Tool::Cursor | Tool::Text => return,
+            _ => {
+                self.preview = Some(Element {
+                    shape: match tool {
+                        Tool::Arrow => Shape::Arrow(p, p),
+                        Tool::Rect => Shape::Rect(p, p),
+                        _ => Shape::Path(Rc::new(vec![p])),
+                    },
+                    offset: Pt::default(),
+                    color,
+                    size,
+                    marker: tool == Tool::Marker,
+                });
+            }
+        }
+        self.drag = Some(Gesture {
+            before,
+            start: p,
+            previous: p,
+            index,
+            tool,
+            scale,
+        });
+        self.update(p);
+    }
+    pub fn update(&mut self, p: Pt) {
+        let Some(g) = &mut self.drag else { return };
+        if let Some(el) = &mut self.preview {
+            match &mut el.shape {
+                Shape::Arrow(_, end) | Shape::Rect(_, end) => *end = p,
+                Shape::Path(pts) if (p - *pts.last().unwrap()).length_squared() > 0.16 => {
+                    Rc::make_mut(pts).push(p);
+                }
+                _ => (),
+            }
+        } else if let Some(i) = g.index {
+            self.items[i].offset = g.before[i].offset + (p - g.start);
+        } else {
+            let delta = p - g.previous;
+            let steps = ((delta.length() / (5. * g.scale)).ceil() as u32).max(1);
+            for step in 1..=steps {
+                let sample = g.previous + delta * (step as f32 / steps as f32);
+                if let Some(i) = self.items.iter().rposition(|s| s.hit(sample, 7. * g.scale)) {
+                    self.items.remove(i);
+                }
+            }
+        }
+        g.previous = p;
+    }
+    pub fn cancel(&mut self) {
+        self.preview = None;
+        if let Some(g) = self.drag.take() {
+            self.items = g.before;
+        }
+    }
+    pub fn finish(&mut self, p: Pt) -> Option<Element> {
+        self.update(p);
+        let g = self.drag.take()?;
+        if let Some(mut el) = self.preview.take() {
+            if g.tool == Tool::Quick {
+                if (p - g.start).length() < 2. {
+                    el.size = 13. * g.scale;
+                }
+                return Some(el);
+            }
+            if matches!(g.tool, Tool::Arrow | Tool::Rect) && (p - g.start).length() < 2. {
+                return None;
+            }
+            self.items.push(el);
+        }
+        if self.items.len() != g.before.len() || (g.index.is_some() && g.start != p) {
+            self.remember(g.before);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn p(x: f32, y: f32) -> Pt {
+        Pt::new(x, y)
+    }
+    fn line(b: &mut Board, t: Tool) {
+        b.begin(t, p(100., 100.), 0, 4., 1.);
+        b.finish(p(200., 200.));
+    }
+    #[test]
+    fn newest_element_moves_and_keeps_shape() {
+        let mut b = Board::default();
+        line(&mut b, Tool::Pen);
+        b.add_text(p(90., 90.), "5만 원 포함\n>= 50000", 26., 0, p(180., 70.));
+        b.begin(Tool::Move, p(100., 100.), 0, 4., 1.);
+        b.update(p(200., 300.));
+        b.finish(p(300., 400.));
+        assert_eq!(b.items[0].offset, Pt::default());
+        assert!(b.items[1].hit(p(300., 400.), 0.));
+        b.undo();
+        assert!(b.items[1].hit(p(100., 100.), 0.));
+        b.redo();
+        assert!(!b.items[1].hit(p(100., 100.), 0.));
+    }
+    #[test]
+    fn undo_is_per_gesture() {
+        for tool in [Tool::Pen, Tool::Marker, Tool::Arrow, Tool::Rect] {
+            let mut b = Board::default();
+            line(&mut b, tool);
+            b.begin(Tool::Move, p(100., 100.), 0, 4., 1.);
+            b.update(p(215., 300.));
+            b.cancel();
+            assert!(b.items[0].hit(p(100., 100.), 0.));
+            b.begin(Tool::Eraser, p(50., 100.), 0, 4., 1.);
+            b.finish(p(300., 100.));
+            assert!(b.items.is_empty());
+            b.undo();
+            assert_eq!(b.items.len(), 1);
+            b.clear();
+            b.undo();
+            assert_eq!(b.items.len(), 1);
+            line(&mut b, Tool::Arrow);
+            assert!(!b.can_redo());
+        }
+    }
+    #[test]
+    fn no_history_for_temporary_or_empty_edits() {
+        let mut b = Board::default();
+        b.add_text(Pt::default(), " \r\n", 26., 0, Pt::default());
+        b.begin(Tool::Quick, p(1., 1.), 0, 4., 1.);
+        assert!(b.finish(p(1., 1.)).is_some());
+        b.begin(Tool::Move, p(100., 100.), 0, 4., 1.);
+        assert!(b.items.is_empty() && !b.can_undo() && !b.dragging());
+    }
+}

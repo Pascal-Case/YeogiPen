@@ -1,0 +1,339 @@
+use crate::board::{Element, Pt, Shape, arrow_head};
+use std::{ffi::c_void, mem::size_of, ptr::null_mut};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::*,
+        },
+        UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
+    },
+    core::{Error, Result, w},
+};
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    let channel = |shift: u32| ((rgb >> shift) & 255) as f32 / 255.;
+    D2D1_COLOR_F {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a,
+    }
+}
+
+// A top-down 32-bit DIB is shared by Direct2D and UpdateLayeredWindow.
+pub struct Bitmap {
+    pub size: SIZE,
+    pub dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    pixels: *mut c_void,
+}
+impl Bitmap {
+    pub fn new(size: SIZE) -> Result<Self> {
+        if size.cx <= 0 || size.cy <= 0 {
+            return Err(Error::new(E_INVALIDARG, "화면 크기를 확인하세요."));
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let mut pixels = null_mut();
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                let err = Error::from_thread();
+                let _ = DeleteObject(bitmap.into());
+                return Err(err);
+            }
+            let old = SelectObject(dc, bitmap.into());
+            let result = Self {
+                size,
+                dc,
+                bitmap,
+                old,
+                pixels,
+            };
+            if old.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            Ok(result)
+        }
+    }
+    pub fn pixels(&self) -> &[u8] {
+        // The DIB has one tightly packed BGRA row per physical monitor row.
+        // We read it only after EndDraw or GdiFlush, on the window thread.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.pixels.cast(),
+                self.size.cx as usize * self.size.cy as usize * 4,
+            )
+        }
+    }
+}
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Surface {
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    round: ID2D1StrokeStyle,
+    d2d: ID2D1Factory,
+    fonts: IDWriteFactory,
+    pub bitmap: Bitmap,
+}
+
+impl Surface {
+    pub fn new(size: SIZE) -> Result<Self> {
+        unsafe {
+            let bitmap = Bitmap::new(size)?;
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let target = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+                ..Default::default()
+            })?;
+            target.BindDC(
+                bitmap.dc,
+                &RECT {
+                    left: 0,
+                    right: size.cx,
+                    top: 0,
+                    bottom: size.cy,
+                },
+            )?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = target.CreateSolidColorBrush(&rgba(0, 1.), None)?;
+            let round = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok(Self {
+                target,
+                brush,
+                round,
+                d2d,
+                fonts,
+                bitmap,
+            })
+        }
+    }
+    pub fn paint(
+        &self,
+        hwnd: HWND,
+        origin: POINT,
+        interactive: bool,
+        draw: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
+        unsafe {
+            self.target.BeginDraw();
+            // Completely transparent pixels in a layered window pass clicks to the desktop.
+            let alpha = if interactive { 1. / 255. } else { 0. };
+            self.target.Clear(Some(&rgba(0, alpha)));
+            let result = draw(self);
+            self.target.EndDraw(None, None)?;
+            result?;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                BlendFlags: 0,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&origin),
+                Some(&self.bitmap.size),
+                Some(self.bitmap.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+    pub fn color(&self, rgb: u32, alpha: f32) {
+        unsafe { self.brush.SetColor(&rgba(rgb, alpha)) }
+    }
+    pub fn disk(&self, p: Pt, r: f32) {
+        unsafe {
+            self.target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: p,
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.brush,
+            )
+        }
+    }
+    pub fn line(&self, a: Pt, b: Pt, size: f32) {
+        unsafe { self.target.DrawLine(a, b, &self.brush, size, &self.round) }
+    }
+    pub fn box_area(&self, bounds: D2D_RECT_F, r: f32, stroke: f32) {
+        let area = D2D1_ROUNDED_RECT {
+            rect: bounds,
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            if stroke == 0. {
+                self.target.FillRoundedRectangle(&area, &self.brush)
+            } else {
+                self.target
+                    .DrawRoundedRectangle(&area, &self.brush, stroke, &self.round)
+            }
+        }
+    }
+    fn path(&self, pts: &[Pt], offset: Pt, size: f32) -> Result<()> {
+        if pts.len() == 1 {
+            self.disk(pts[0] + offset, size * 0.5);
+            return Ok(());
+        }
+        unsafe {
+            // Stroke the entire path at once so highlighter segments do not darken at joins.
+            let geo = self.d2d.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            sink.BeginFigure(pts[0] + offset, D2D1_FIGURE_BEGIN_HOLLOW);
+            if offset == Pt::default() {
+                sink.AddLines(&pts[1..])
+            } else {
+                for p in &pts[1..] {
+                    sink.AddLine(*p + offset);
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            self.target
+                .DrawGeometry(&geo, &self.brush, size, &self.round);
+        }
+        Ok(())
+    }
+    fn layout(&self, text: &str, size: f32, limit: f32) -> Result<IDWriteTextLayout> {
+        unsafe {
+            let fmt = self.fonts.CreateTextFormat(
+                w!("Malgun Gothic"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("ko-KR"),
+            )?;
+            self.fonts.CreateTextLayout(
+                &text.encode_utf16().collect::<Vec<_>>(),
+                &fmt,
+                limit,
+                65535.,
+            )
+        }
+    }
+    pub fn measure(&self, text: &str, size: f32, limit: f32) -> Result<Pt> {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            self.layout(text, size, limit)?.GetMetrics(&mut metrics)?;
+        }
+        Ok(Pt::new(
+            metrics.width.ceil().min(limit),
+            metrics.height.ceil(),
+        ))
+    }
+    pub fn label(&self, text: &str, size: f32, center: Pt) -> Result<()> {
+        let layout = self.layout(text, size, 1000.)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.GetMetrics(&mut metrics)?;
+            let off = Pt::new(metrics.width, metrics.height) * 0.5;
+            self.target.DrawTextLayout(
+                center - off,
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+    pub fn element(&self, el: &Element) -> Result<()> {
+        let o = el.offset;
+        let size = el.size;
+        self.color(el.color, if el.marker { 0.36 } else { 1. });
+        match &el.shape {
+            Shape::Path(pts) => self.path(pts, o, size)?,
+            Shape::Arrow(a, b) => {
+                self.line(*a + o, *b + o, size);
+                self.path(&arrow_head(*a, *b, size), o, size)?;
+            }
+            Shape::Rect(a, b) => self.box_area(
+                rect(
+                    a.X.min(b.X) + o.X,
+                    a.Y.min(b.Y) + o.Y,
+                    (b.X - a.X).abs(),
+                    (b.Y - a.Y).abs(),
+                ),
+                1.,
+                size,
+            ),
+            Shape::Text { value, extent } => {
+                let gap = (size * 0.24).round();
+                let bg = rect(
+                    o.X - gap,
+                    o.Y - gap * 0.5,
+                    extent.X + gap * 2.,
+                    extent.Y + gap,
+                );
+                self.color(0x101a27, 0.94);
+                self.box_area(bg, gap, 0.);
+                self.color(el.color, 1.);
+                let layout = self.layout(value, size, extent.X + 0.5)?;
+                unsafe {
+                    self.target.DrawTextLayout(
+                        o,
+                        &layout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
