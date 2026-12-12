@@ -5,7 +5,10 @@ use crate::{
     render::Surface,
     toolbar::{Button, Toolbar},
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,7 +23,9 @@ pub struct Session {
     monitor: Monitor,
     layer: Surface,
     toolbar: Toolbar,
+    bar_drag: Option<Pt>,
     board: Board,
+    other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
     flashes: Vec<(Instant, Element)>,
     tool: Tool,
@@ -39,15 +44,16 @@ fn position(l: LPARAM) -> Pt {
 }
 
 impl Session {
-    pub fn new(ink: HWND, bar: HWND, tool: Tool) -> Result<Self> {
-        let monitor = Monitor::at_pointer()?;
-        let mut s = Self {
+    fn new(ink: HWND, bar: HWND, tool: Tool, monitor: Monitor) -> Result<Self> {
+        Ok(Self {
             ink,
             bar,
             layer: Surface::new(monitor.size)?,
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
+            bar_drag: None,
             monitor,
             board: Board::default(),
+            other_boards: HashMap::new(),
             editor: None,
             flashes: vec![],
             tool,
@@ -56,9 +62,40 @@ impl Session {
             previous: unsafe { GetForegroundWindow() },
             normal: tool != Tool::Quick,
             finished: false,
-        };
+        })
+    }
+    pub fn start(ink: HWND, bar: HWND, tool: Tool, monitor: Monitor) -> Result<Self> {
+        let mut s = Self::new(ink, bar, tool, monitor)?;
         s.select(tool)?;
         Ok(s)
+    }
+    pub fn on_monitor(&self, monitor: Monitor) -> bool {
+        self.monitor.origin == monitor.origin
+    }
+    fn switch_monitor(&mut self, target: Monitor) -> Result<()> {
+        if self.monitor == target {
+            return Ok(());
+        }
+        let toolbar = Toolbar::new(target.work, target.scale)?;
+        if self.monitor.size != target.size {
+            self.layer = Surface::new(target.size)?;
+        }
+        // Only the active screen needs a bitmap. Desktop origins are stable until
+        // WM_DISPLAYCHANGE ends this session, including screens left of the primary.
+        if !self.on_monitor(target) {
+            let from = self.monitor.origin;
+            let to = target.origin;
+            let next = self.other_boards.remove(&(to.x, to.y)).unwrap_or_default();
+            self.other_boards
+                .insert((from.x, from.y), std::mem::replace(&mut self.board, next));
+            self.flashes.clear();
+            unsafe {
+                let _ = KillTimer(Some(self.ink), EXPIRE);
+            }
+        }
+        self.monitor = target;
+        self.toolbar = toolbar;
+        Ok(())
     }
     fn paint_layer(&self) -> Result<()> {
         self.layer.paint(
@@ -82,6 +119,16 @@ impl Session {
                 .paint(self.bar, self.tool, self.color, self.heavy, &self.board)?;
         }
         Ok(())
+    }
+    fn focus_ink(&mut self) {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if !foreground.is_invalid() && foreground != self.ink && foreground != self.bar {
+                self.previous = foreground;
+            }
+            activate(self.ink);
+            let _ = SetFocus(Some(self.ink));
+        }
     }
     fn return_to_desktop(&self) -> Result<()> {
         activate(self.previous);
@@ -114,14 +161,15 @@ impl Session {
         }
         Ok(())
     }
-    fn cancel_drag(&mut self) {
+    fn cancel_drag(&mut self) -> Result<()> {
         self.board.cancel();
-        self.toolbar.drag = None;
+        self.end_bar_drag(None)?;
         unsafe {
-            if [self.ink, self.bar].contains(&GetCapture()) {
+            if GetCapture() == self.ink {
                 let _ = ReleaseCapture();
             }
         }
+        Ok(())
     }
     fn commit_text(&mut self) -> Result<()> {
         if let Some(editor) = self.editor.take() {
@@ -148,14 +196,14 @@ impl Session {
         }
         Ok(())
     }
-    pub fn select(&mut self, tool: Tool) -> Result<()> {
+    fn select(&mut self, tool: Tool) -> Result<()> {
+        self.select_on(tool, self.monitor)
+    }
+    pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
         self.commit_text()?;
-        self.cancel_drag();
+        self.cancel_drag()?;
+        self.switch_monitor(monitor)?;
         let pass = tool == Tool::Cursor;
-        let foreground = unsafe { GetForegroundWindow() };
-        if !pass && !foreground.is_invalid() && foreground != self.ink && foreground != self.bar {
-            self.previous = foreground;
-        }
         self.tool = tool;
         let cursor = match tool {
             Tool::Move => IDC_SIZEALL,
@@ -167,14 +215,12 @@ impl Session {
         self.paint_layer()?;
         show(self.ink, true);
         if pass {
+            let foreground = unsafe { GetForegroundWindow() };
             if foreground == self.ink || foreground == self.bar {
                 self.return_to_desktop()?;
             }
         } else {
-            activate(self.ink);
-            unsafe {
-                let _ = SetFocus(Some(self.ink));
-            }
+            self.focus_ink();
         }
         self.paint_bar()?;
         show(self.bar, self.normal);
@@ -275,23 +321,22 @@ impl Session {
         }
         self.paint_bar()
     }
-    fn action(&mut self, btn: Button) -> Result<()> {
+    fn action(&mut self, btn: Button, point: Pt) -> Result<()> {
         use Button::*;
         self.commit_text()?;
-        self.cancel_drag();
+        self.cancel_drag()?;
         match btn {
             ToolBtn(tool) => return self.select(tool),
             Grip => {
-                let p = mouse()?;
-                let o = self.toolbar.origin;
-                self.toolbar.drag = Some(POINT {
-                    x: p.x - o.x,
-                    y: p.y - o.y,
-                });
+                // The toolbar is non-activating. Its thread needs the foreground
+                // to keep receiving mouse input outside the window in cursor mode.
+                self.focus_ink();
+                self.bar_drag = Some(self.toolbar.grip_offset(point));
                 self.toolbar.hover = None;
                 unsafe {
                     SetCapture(self.bar);
                 }
+                return self.paint_bar();
             }
             Color(i) => {
                 self.color = i;
@@ -321,8 +366,8 @@ impl Session {
     fn key(&mut self, key: u16) -> Result<()> {
         use Button::*;
         if key == VK_ESCAPE.0 {
-            if self.board.dragging() || self.toolbar.drag.is_some() {
-                self.cancel_drag();
+            if self.board.dragging() || self.bar_drag.is_some() {
+                self.cancel_drag()?;
                 self.paint_layer()?;
             } else if self.tool == Tool::Quick && self.normal {
                 self.select(Tool::Cursor)?;
@@ -331,11 +376,11 @@ impl Session {
             }
             return Ok(());
         }
-        if self.board.dragging() || self.toolbar.drag.is_some() {
+        if self.board.dragging() || self.bar_drag.is_some() {
             return Ok(());
         }
         if key == VK_DELETE.0 {
-            return self.action(Clear);
+            return self.action(Clear, Pt::default());
         }
         if key > 127 {
             return Ok(());
@@ -363,22 +408,41 @@ impl Session {
                 _ => return Ok(()),
             }
         };
-        self.action(btn)
+        self.action(btn, Pt::default())
     }
-    fn bar_motion(&mut self, point: Pt) -> Result<()> {
-        if let Some(d) = self.toolbar.drag {
-            let p = mouse()?;
-            let work = self.monitor.work;
-            let size = self.toolbar.surface.bitmap.size;
-            let x = (p.x - d.x).clamp(work.left, (work.right - size.cx).max(work.left));
-            let y = (p.y - d.y).clamp(work.top, (work.bottom - size.cy).max(work.top));
-            self.toolbar.origin = POINT { x, y };
+    fn end_bar_drag(&mut self, drop_at: Option<POINT>) -> Result<()> {
+        let Some(offset) = self.bar_drag.take() else {
+            return Ok(());
+        };
+        unsafe {
+            if GetCapture() == self.bar {
+                let _ = ReleaseCapture();
+            }
+        }
+        if let Some(point) = drop_at {
+            let target = Monitor::at_point(point)?;
+            if self.monitor != target {
+                self.switch_monitor(target)?;
+                self.paint_layer()?;
+            }
+            self.toolbar.place(point, offset, target.work);
+        }
+        self.paint_bar()?;
+        if self.tool == Tool::Cursor {
+            self.return_to_desktop()?;
+        }
+        Ok(())
+    }
+    fn bar_motion(&mut self, point: Pt, screen: POINT) -> Result<()> {
+        if let Some(offset) = self.bar_drag {
+            // Preview freely across monitors. Commit the destination only on release.
+            let origin = self.toolbar.dragged_origin(screen, offset);
             unsafe {
                 SetWindowPos(
                     self.bar,
                     None,
-                    x,
-                    y,
+                    origin.x,
+                    origin.y,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -426,20 +490,17 @@ impl Session {
             match kind {
                 WM_LBUTTONDOWN => {
                     if let Some(b) = self.toolbar.hit(p) {
-                        self.action(b)?;
+                        self.action(b, p)?;
                     }
                 }
-                WM_MOUSEMOVE => self.bar_motion(p)?,
-                WM_LBUTTONUP if self.toolbar.drag.take().is_some() => unsafe {
-                    let _ = ReleaseCapture();
-                },
-                WM_MOUSELEAVE => {
-                    self.toolbar.hover = None;
+                WM_MOUSEMOVE => self.bar_motion(p, msg.pt)?,
+                WM_LBUTTONUP => self.end_bar_drag(Some(msg.pt))?,
+                WM_MOUSELEAVE if self.toolbar.hover.take().is_some() => {
                     self.paint_bar()?;
                 }
                 CAPTURE_LOST => {
                     if unsafe { GetCapture() } != self.bar {
-                        self.toolbar.drag = None;
+                        self.end_bar_drag(None)?;
                     }
                 }
                 _ => return Ok(false),
@@ -452,7 +513,7 @@ impl Session {
                     self.paint_layer()?;
                 }
                 WM_LBUTTONUP => self.release(p)?,
-                WM_KEYDOWN if self.tool != Tool::Cursor => {
+                WM_KEYDOWN if self.tool != Tool::Cursor || self.bar_drag.is_some() => {
                     if msg.lParam.0 & (1 << 30) == 0 {
                         self.key(key)?;
                     }
@@ -474,7 +535,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.editor = None;
-        self.cancel_drag();
+        let _ = self.cancel_drag();
         unsafe {
             let _ = KillTimer(Some(self.ink), EXPIRE);
             let _ = KillTimer(Some(self.ink), RESTACK);
@@ -485,5 +546,63 @@ impl Drop for Session {
                 activate(self.previous);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+
+    fn monitor(x: i32, y: i32, width: i32, height: i32, scale: f32) -> Monitor {
+        Monitor {
+            origin: POINT { x, y },
+            size: SIZE {
+                cx: width,
+                cy: height,
+            },
+            work: RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height - 40,
+            },
+            scale,
+        }
+    }
+
+    #[test]
+    fn three_displays_keep_separate_ink_and_history() -> Result<()> {
+        let center = monitor(0, 0, 1280, 720, 1.);
+        let right = monitor(1280, 0, 1280, 720, 1.);
+        let left = monitor(-1600, -183, 1600, 1000, 1.5);
+        let ink = window(w!("YeogiPen.TestInk"), None)?;
+        let bar = window(w!("YeogiPen.TestBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Pen, center)?;
+        let p = Pt::new(120., 90.);
+        s.board.begin(Tool::Pen, p, COLORS[1], s.width(), 1.);
+        s.board.finish(p);
+        let dc = s.layer.bitmap.dc;
+        s.switch_monitor(right)?;
+        assert_eq!(s.layer.bitmap.dc, dc);
+        assert!(s.board.items.is_empty() && !s.board.can_undo());
+        s.board
+            .add_text(p, "오른쪽", 24., COLORS[2], Pt::new(85., 30.));
+        s.board.undo();
+        s.switch_monitor(left)?;
+        assert_eq!(s.layer.bitmap.size, left.size);
+        assert_eq!(s.width(), 6.);
+        assert!(!s.board.can_redo());
+        s.switch_monitor(center)?;
+        assert_eq!(s.width(), 4.);
+        assert_eq!(s.board.items[0].color, COLORS[1]);
+        s.board.undo();
+        assert!(s.board.items.is_empty());
+        s.switch_monitor(right)?;
+        s.board.redo();
+        assert_eq!(s.board.items[0].color, COLORS[2]);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
     }
 }

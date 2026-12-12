@@ -49,7 +49,7 @@ const MINT: u32 = 0x82f2d0;
 impl Button {
     pub fn hint(self) -> &'static str {
         match self {
-            Grip => "여기펜  ·  도구 막대 이동",
+            Grip => "다른 모니터로 끌어 이동",
             ToolBtn(Cursor) => "커서  V  ·  원래 화면 조작",
             ToolBtn(Quick) => "한 번 짚기  ·  3초 후 사라짐",
             ToolBtn(Pen) => "펜  P",
@@ -101,11 +101,10 @@ impl Button {
 }
 
 pub struct Toolbar {
-    pub surface: Surface,
-    pub origin: POINT,
+    surface: Surface,
+    origin: POINT,
     scale: f32,
     pub hover: Option<Button>,
-    pub drag: Option<POINT>,
 }
 impl Toolbar {
     pub fn new(work: RECT, dpi: f32) -> Result<Self> {
@@ -124,8 +123,25 @@ impl Toolbar {
             scale,
             surface: Surface::new(size)?,
             hover: None,
-            drag: None,
         })
+    }
+    // Keep the grabbed point in toolbar units across changes of DPI or available width.
+    pub fn grip_offset(&self, point: Pt) -> Pt {
+        point * (1. / self.scale)
+    }
+    pub fn dragged_origin(&self, pointer: POINT, offset: Pt) -> POINT {
+        POINT {
+            x: pointer.x - (offset.X * self.scale).round() as i32,
+            y: pointer.y - (offset.Y * self.scale).round() as i32,
+        }
+    }
+    pub fn place(&mut self, pointer: POINT, offset: Pt, work: RECT) {
+        let p = self.dragged_origin(pointer, offset);
+        let size = self.surface.bitmap.size;
+        self.origin = POINT {
+            x: p.x.clamp(work.left, (work.right - size.cx).max(work.left)),
+            y: p.y.clamp(work.top, (work.bottom - size.cy).max(work.top)),
+        };
     }
     pub fn hit(&self, p: Pt) -> Option<Button> {
         if (p.Y / self.scale - ROW).abs() > 25. {
@@ -333,5 +349,38 @@ fn icon(g: &Surface, center: Pt, s: f32, b: Button) {
             outline(8., 9., 8., 8., 4.)
         }
         _ => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_rescales_the_grip_and_keeps_the_whole_bar_in_the_work_area() -> Result<()> {
+        let work = RECT {
+            left: -2560,
+            top: -183,
+            right: 0,
+            bottom: 1370,
+        };
+        let offset = Toolbar::new(work, 1.)?.grip_offset(Pt::new(20., 72.));
+        let mut bar = Toolbar::new(work, 1.5)?;
+        let drop = POINT { x: -1970, y: 170 };
+        bar.place(drop, offset, work);
+        assert_eq!(bar.origin, POINT { x: -2000, y: 62 });
+        assert_eq!(bar.hit(Pt::new(30., 108.)), Some(Grip));
+        bar.place(POINT { x: -1, y: 1416 }, offset, work);
+        assert_eq!(bar.origin.x + bar.surface.bitmap.size.cx, work.right);
+        assert_eq!(bar.origin.y + bar.surface.bitmap.size.cy, work.bottom);
+        bar.place(POINT { x: -2560, y: -183 }, offset, work);
+        assert_eq!(
+            bar.origin,
+            POINT {
+                x: work.left,
+                y: work.top
+            }
+        );
+        Ok(())
     }
 }

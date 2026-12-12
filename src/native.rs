@@ -45,6 +45,7 @@ pub fn key_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(key.0 as i32) < 0 }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Monitor {
     pub origin: POINT,
     pub size: SIZE,
@@ -53,8 +54,11 @@ pub struct Monitor {
 }
 impl Monitor {
     pub fn at_pointer() -> Result<Self> {
+        Self::at_point(mouse()?)
+    }
+    pub fn at_point(point: POINT) -> Result<Self> {
         unsafe {
-            let handle = MonitorFromPoint(mouse()?, MONITOR_DEFAULTTONEAREST);
+            let handle = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()

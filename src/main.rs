@@ -45,7 +45,7 @@ fn run() -> Result<()> {
                 "다른 앱에서 단축키를 사용 중입니다. 알림 영역의 여기펜 아이콘으로도 시작할 수 있습니다.",
             );
         }
-        let mut active = Some(Session::new(ink, bar, Tool::Pen)?);
+        let mut active = Some(Session::start(ink, bar, Tool::Pen, Monitor::at_pointer()?)?);
         let mut msg = MSG::default();
         loop {
             match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -72,20 +72,22 @@ fn run() -> Result<()> {
                 _ => 0,
             };
             match command {
-                1 if active.as_ref().is_some_and(|s| s.normal) => active = None,
-                1 | 4 => {
-                    if let Some(s) = &mut active {
-                        s.normal = true;
-                        s.select(Tool::Pen)?;
-                    } else {
-                        active = Some(Session::new(ink, bar, Tool::Pen)?);
-                    }
-                }
-                2 => {
-                    if let Some(s) = &mut active {
-                        s.select(Tool::Quick)?;
-                    } else {
-                        active = Some(Session::new(ink, bar, Tool::Quick)?);
+                1 | 2 | 4 => {
+                    let monitor = Monitor::at_pointer()?;
+                    let tool = if command == 2 { Tool::Quick } else { Tool::Pen };
+                    match &mut active {
+                        Some(s)
+                            if command == 1
+                                && s.normal
+                                && (msg.message == TRAY || s.on_monitor(monitor)) =>
+                        {
+                            active = None
+                        }
+                        Some(s) => {
+                            s.normal |= tool == Tool::Pen;
+                            s.select_on(tool, monitor)?;
+                        }
+                        None => active = Some(Session::start(ink, bar, tool, monitor)?),
                     }
                 }
                 3 => break,
