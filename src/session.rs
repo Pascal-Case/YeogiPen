@@ -27,7 +27,7 @@ pub struct Session {
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
-    flashes: Vec<(Instant, Element)>,
+    flashes: Vec<Flash>,
     tool: Tool,
     color: usize,
     heavy: bool,
@@ -36,8 +36,30 @@ pub struct Session {
     pub finished: bool,
 }
 
-const EXPIRE: usize = 1;
+const FADE_TIMER: usize = 1;
 const RESTACK: usize = 2;
+const FLASH_LIFETIME: Duration = Duration::from_secs(3);
+const FADE_TIME: Duration = Duration::from_millis(600);
+const FRAME_TIME: Duration = Duration::from_millis(16);
+
+struct Flash {
+    stroke: Element,
+    expires: Instant,
+}
+
+impl Flash {
+    fn opacity(&self, now: Instant) -> f32 {
+        let left = self.expires.saturating_duration_since(now);
+        let t = (left.as_secs_f32() / FADE_TIME.as_secs_f32()).min(1.);
+        t * t * (3. - 2. * t)
+    }
+
+    fn next_frame(&self, now: Instant) -> Duration {
+        let left = self.expires.saturating_duration_since(now);
+        // Sleep through the fully opaque part of the stroke's lifetime.
+        left.saturating_sub(FADE_TIME).max(FRAME_TIME).min(left)
+    }
+}
 
 fn position(l: LPARAM) -> Pt {
     Pt::new(l.0 as i16 as f32, (l.0 >> 16) as i16 as f32)
@@ -88,10 +110,7 @@ impl Session {
             let next = self.other_boards.remove(&(to.x, to.y)).unwrap_or_default();
             self.other_boards
                 .insert((from.x, from.y), std::mem::replace(&mut self.board, next));
-            self.flashes.clear();
-            unsafe {
-                let _ = KillTimer(Some(self.ink), EXPIRE);
-            }
+            self.clear_flashes();
         }
         self.monitor = target;
         self.toolbar = toolbar;
@@ -104,10 +123,11 @@ impl Session {
             self.tool != Tool::Cursor,
             |g| {
                 for item in self.board.items.iter().chain(&self.board.preview) {
-                    g.element(item)?;
+                    g.element(item, 1.)?;
                 }
-                for (_, item) in &self.flashes {
-                    g.element(item)?;
+                let now = Instant::now();
+                for flash in &self.flashes {
+                    g.element(&flash.stroke, flash.opacity(now))?;
                 }
                 Ok(())
             },
@@ -205,6 +225,10 @@ impl Session {
         self.switch_monitor(monitor)?;
         let pass = tool == Tool::Cursor;
         self.tool = tool;
+        if pass && !self.normal && self.flashes.is_empty() {
+            self.finished = true;
+            return Ok(());
+        }
         let cursor = match tool {
             Tool::Move => IDC_SIZEALL,
             Tool::Text => IDC_IBEAM,
@@ -270,26 +294,33 @@ impl Session {
         unsafe {
             let _ = ReleaseCapture();
         }
-        if let Some(el) = flash {
-            self.flashes
-                .push((Instant::now() + Duration::from_secs(3), el));
-            self.expire()?;
-            return self.select(Tool::Cursor);
+        if let Some(stroke) = flash {
+            self.flashes.push(Flash {
+                stroke,
+                expires: Instant::now() + FLASH_LIFETIME,
+            });
+            return self.update_flashes();
         }
         self.paint_layer()?;
         self.paint_bar()
     }
-    fn expire(&mut self) -> Result<()> {
-        let now = Instant::now();
-        self.flashes.retain(|(time, _)| *time > now);
+    fn clear_flashes(&mut self) {
+        self.flashes.clear();
         unsafe {
-            let _ = KillTimer(Some(self.ink), EXPIRE);
-            if let Some((time, _)) = self.flashes.first() {
-                let ms = (*time - now).as_millis() as u32 + 1;
-                if SetTimer(Some(self.ink), EXPIRE, ms, None) == 0 {
-                    return Err(Error::from_thread());
-                }
-            } else if !self.normal && self.tool == Tool::Cursor {
+            let _ = KillTimer(Some(self.ink), FADE_TIMER);
+        }
+    }
+    fn update_flashes(&mut self) -> Result<()> {
+        let now = Instant::now();
+        self.flashes.retain(|flash| flash.expires > now);
+        if let Some(oldest) = self.flashes.first() {
+            let ms = oldest.next_frame(now).as_millis().max(1) as u32;
+            if unsafe { SetTimer(Some(self.ink), FADE_TIMER, ms, None) } == 0 {
+                return Err(Error::from_thread());
+            }
+        } else {
+            self.clear_flashes();
+            if !self.normal && self.tool == Tool::Cursor {
                 self.finished = true;
             }
         }
@@ -349,7 +380,7 @@ impl Session {
             Redo => self.board.redo(),
             Clear => {
                 self.board.clear();
-                self.flashes.clear();
+                self.clear_flashes();
             }
             Capture => {
                 self.paint_layer()?;
@@ -518,7 +549,7 @@ impl Session {
                         self.key(key)?;
                     }
                 }
-                WM_TIMER if msg.wParam.0 == EXPIRE => self.expire()?,
+                WM_TIMER if msg.wParam.0 == FADE_TIMER => self.update_flashes()?,
                 WM_TIMER if msg.wParam.0 == RESTACK => self.restack()?,
                 CAPTURE_LOST if self.board.dragging() && unsafe { GetCapture() } != hwnd => {
                     self.board.cancel();
@@ -536,8 +567,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.editor = None;
         let _ = self.cancel_drag();
+        self.clear_flashes();
         unsafe {
-            let _ = KillTimer(Some(self.ink), EXPIRE);
             let _ = KillTimer(Some(self.ink), RESTACK);
             let restore = GetForegroundWindow() == self.ink;
             show(self.bar, false);
@@ -569,6 +600,43 @@ mod tests {
             },
             scale,
         }
+    }
+
+    #[test]
+    fn quick_marks_fade_independently_and_leave_the_tool_selected() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestQuickInk"), None)?;
+        let bar = window(w!("YeogiPen.TestQuickBar"), Some(ink))?;
+        let display = monitor(0, 0, 1280, 720, 1.);
+        for normal in [false, true] {
+            let mut s = Session::new(ink, bar, Tool::Quick, display)?;
+            s.normal = normal;
+            for x in [40., 90.] {
+                let p = Pt::new(x, 50.);
+                s.board.begin(s.tool, p, COLORS[0], s.width(), 1.);
+                s.release(p)?;
+                assert_eq!(s.tool, Tool::Quick);
+            }
+            assert_eq!(s.flashes.len(), 2);
+            let first_end = s.flashes[0].expires;
+            s.flashes[1].expires = first_end + FADE_TIME;
+            let start = first_end - FLASH_LIFETIME;
+            let middle = first_end - FADE_TIME / 2;
+            assert_eq!(s.flashes[0].next_frame(start), FLASH_LIFETIME - FADE_TIME);
+            assert_eq!(s.flashes[0].next_frame(middle), FRAME_TIME);
+            assert_eq!(s.flashes[0].opacity(start), 1.);
+            assert_eq!(s.flashes[0].opacity(middle), 0.5);
+            assert_eq!(s.flashes[1].opacity(middle), 1.);
+            assert_eq!(s.flashes[0].opacity(first_end), 0.);
+            s.flashes[0].expires = Instant::now();
+            s.update_flashes()?;
+            assert_eq!(s.flashes.len(), 1);
+            s.flashes[0].expires = Instant::now();
+            s.update_flashes()?;
+            assert!(s.flashes.is_empty() && !s.finished && !s.board.can_undo());
+            assert_eq!(s.tool, Tool::Quick);
+        }
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
     }
 
     #[test]

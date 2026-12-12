@@ -51,7 +51,7 @@ impl Button {
         match self {
             Grip => "다른 모니터로 끌어 이동",
             ToolBtn(Cursor) => "커서  V  ·  원래 화면 조작",
-            ToolBtn(Quick) => "한 번 짚기  ·  3초 후 사라짐",
+            ToolBtn(Quick) => "한 번 짚기  ·  3초 후 사라짐  ·  V 커서",
             ToolBtn(Pen) => "펜  P",
             ToolBtn(Marker) => "형광펜  H",
             ToolBtn(Arrow) => "화살표  A",

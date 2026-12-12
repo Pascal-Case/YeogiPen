@@ -292,10 +292,10 @@ impl Surface {
         }
         Ok(())
     }
-    pub fn element(&self, el: &Element) -> Result<()> {
+    pub fn element(&self, el: &Element, opacity: f32) -> Result<()> {
         let o = el.offset;
         let size = el.size;
-        self.color(el.color, if el.marker { 0.36 } else { 1. });
+        self.color(el.color, opacity * if el.marker { 0.36 } else { 1. });
         match &el.shape {
             Shape::Path(pts) => self.path(pts, o, size)?,
             Shape::Arrow(a, b) => {
@@ -320,9 +320,9 @@ impl Surface {
                     extent.X + gap * 2.,
                     extent.Y + gap,
                 );
-                self.color(0x101a27, 0.94);
+                self.color(0x101a27, 0.94 * opacity);
                 self.box_area(bg, gap, 0.);
-                self.color(el.color, 1.);
+                self.color(el.color, opacity);
                 let layout = self.layout(value, size, extent.X + 0.5)?;
                 unsafe {
                     self.target.DrawTextLayout(

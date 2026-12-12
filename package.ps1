@@ -34,7 +34,7 @@ try {
     try {
         $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
         try {
-            foreach ($name in 'README.md','LICENSE','Cargo.toml','Cargo.lock','package.ps1') {
+            foreach ($name in 'README.md','LICENSE','Cargo.toml','Cargo.lock','package.ps1','build.rs','assets/YeogiPen.rc','assets/YeogiPen.ico') {
                 [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,(Join-Path $PSScriptRoot $name),$name)
             }
             foreach ($file in Get-ChildItem -LiteralPath 'src' -Filter '*.rs' -File) {

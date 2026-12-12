@@ -17,6 +17,7 @@ use windows::{
 
 pub const INK_CLASS: PCWSTR = w!("YeogiPen.Ink");
 pub const BAR_CLASS: PCWSTR = w!("YeogiPen.Bar");
+const APP_ICON: PCWSTR = PCWSTR(101u32 as _); // assets/YeogiPen.rc
 pub const TRAY: u32 = WM_APP + 1;
 pub const START: u32 = WM_APP + 2;
 pub const RESET_DISPLAY: u32 = WM_APP + 3;
@@ -116,6 +117,7 @@ pub fn window(class: PCWSTR, owner: Option<HWND>) -> Result<HWND> {
         let wc = WNDCLASSW {
             lpszClassName: class,
             hInstance: module,
+            hIcon: LoadIconW(Some(module), APP_ICON)?,
             lpfnWndProc: Some(window_proc),
             hCursor: LoadCursorW(
                 None,
@@ -196,36 +198,22 @@ pub struct Tray {
 }
 impl Tray {
     pub fn new(hwnd: HWND) -> Result<Self> {
-        // Draw the mint pen at 32px using the Win32 AND mask and BGRA bits.
-        let mut pixels = [0u8; 32 * 32 * 4];
-        let mut mask = [255u8; 128];
-        for y in 0..32usize {
-            for x in 0..32usize {
-                let (u, v) = (x as i32, 31 - y as i32);
-                if (u - 15).pow(2) + (v - 15).pow(2) > 232 {
-                    continue;
-                }
-                let i = 32 * y + x;
-                mask[i / 8] &= !(128 >> (i % 8));
-                let nib =
-                    (u + v - 29).abs() <= 3 && (5..=24).contains(&u) && (u - v - 10).abs() > 1;
-                let tail = (24..=25).contains(&v) && (6..=22).contains(&u);
-                let c = if nib || tail {
-                    [208, 242, 130, 255]
-                } else {
-                    [41, 26, 16, 255]
-                };
-                pixels[i * 4..i * 4 + 4].copy_from_slice(&c);
-            }
-        }
         unsafe {
+            let icon = LoadImageW(
+                Some(HINSTANCE(GetModuleHandleW(None)?.0)),
+                APP_ICON,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )?;
             let mut data = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 1,
                 uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 uCallbackMessage: TRAY,
-                hIcon: CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr())?,
+                hIcon: HICON(icon.0),
                 ..Default::default()
             };
             for (ch, c) in data
