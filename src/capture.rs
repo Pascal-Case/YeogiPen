@@ -122,6 +122,20 @@ fn compose(background: &[u8], ink: &[u8]) -> Vec<u8> {
 }
 
 impl Picture {
+    pub fn from_opaque_layer(layer: &Bitmap) -> Self {
+        let rgb = layer
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[b, g, r, _]| [r, g, b])
+            .collect();
+        Self {
+            size: layer.size,
+            rgb,
+        }
+    }
+
     pub fn zoom(&self, surface: &Surface) -> Result<crate::render::Zoom> {
         crate::render::Zoom::new(surface, self.size, &self.rgb)
     }
@@ -307,6 +321,35 @@ mod tests {
             &bytes[40..],
             &[9, 8, 7, 12, 11, 10, 0, 0, 3, 2, 1, 6, 5, 4, 0, 0]
         );
+    }
+
+    #[test]
+    fn zoom_copy_includes_the_frozen_pixels_and_new_ink() -> Result<()> {
+        let hwnd = crate::native::window(w!("YeogiPen.TestZoomCopy"), None)?;
+        let g = Surface::new(SIZE { cx: 80, cy: 80 })?;
+        let source = Picture {
+            size: SIZE { cx: 2, cy: 2 },
+            rgb: [0, 0, 255].repeat(4),
+        };
+        let zoom = source.zoom(&g)?;
+        g.paint(hwnd, POINT::default(), true, |surface| {
+            zoom.paint(surface);
+            surface.color(0xff0000, 1.);
+            surface.disk(Pt::new(40., 40.), 10.);
+            Ok(())
+        })?;
+        let shot = Picture::from_opaque_layer(&g.bitmap);
+        assert_eq!(&shot.rgb[..3], &[0, 0, 255]);
+        let marked = shot.crop(RECT {
+            left: 39,
+            top: 39,
+            right: 41,
+            bottom: 41,
+        });
+        assert_eq!(marked.rgb, [255, 0, 0].repeat(4));
+        assert_eq!(&marked.dib()[40..43], &[0, 0, 255]);
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd)? };
+        Ok(())
     }
 
     #[test]
