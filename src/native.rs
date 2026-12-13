@@ -27,6 +27,7 @@ pub const RESET_DISPLAY: u32 = WM_APP + 3;
 pub const CAPTURE_LOST: u32 = WM_APP + 4;
 pub const READD_TRAY: u32 = WM_APP + 5;
 pub const TRAY_ACTION: u32 = WM_APP + 6;
+pub const TOGGLE_VISIBILITY: i32 = 5;
 
 pub fn alert(body: &str) {
     unsafe {
@@ -233,6 +234,7 @@ pub struct Tray {
     pub present: bool,
     pub toggle_key: bool,
     pub quick_key: bool,
+    pub visibility_key: bool,
 }
 impl Tray {
     pub fn new(hwnd: HWND) -> Result<Self> {
@@ -267,11 +269,19 @@ impl Tray {
                 b'Q' as u32,
             )
             .is_ok();
+            let visibility_key = RegisterHotKey(
+                Some(hwnd),
+                TOGGLE_VISIBILITY,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                b'H' as u32,
+            )
+            .is_ok();
             Ok(Self {
                 present: Shell_NotifyIconW(NIM_ADD, &data).as_bool(),
                 data,
                 toggle_key,
                 quick_key,
+                visibility_key,
             })
         }
     }
@@ -280,7 +290,7 @@ impl Tray {
             self.present = Shell_NotifyIconW(NIM_ADD, &self.data).as_bool();
         }
     }
-    pub fn menu(&self, active: bool) -> Result<i32> {
+    pub fn menu(&self, active: bool, hidden: bool) -> Result<i32> {
         unsafe {
             let p = mouse()?;
             let menu = CreatePopupMenu()?;
@@ -296,6 +306,18 @@ impl Tray {
                     },
                 )?;
                 AppendMenuW(menu, MF_STRING, 2, w!("한 번 짚기"))?;
+                if active {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        TOGGLE_VISIBILITY as usize,
+                        if hidden {
+                            w!("필기 다시 표시")
+                        } else {
+                            w!("필기 숨기기")
+                        },
+                    )?;
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
                 AppendMenuW(menu, MF_STRING, 3, w!("여기펜 종료"))?;
                 let _ = SetForegroundWindow(self.data.hWnd);
@@ -324,6 +346,9 @@ impl Drop for Tray {
             }
             if self.quick_key {
                 let _ = UnregisterHotKey(Some(self.data.hWnd), 2);
+            }
+            if self.visibility_key {
+                let _ = UnregisterHotKey(Some(self.data.hWnd), TOGGLE_VISIBILITY);
             }
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
             let _ = DestroyIcon(self.data.hIcon);

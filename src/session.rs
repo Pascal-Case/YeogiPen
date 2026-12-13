@@ -32,6 +32,7 @@ pub struct Session {
     color: usize,
     heavy: bool,
     previous: HWND,
+    pub hidden: bool,
     pub normal: bool,
     pub finished: bool,
 }
@@ -87,6 +88,7 @@ impl Session {
             color: 0,
             heavy: false,
             previous: unsafe { GetForegroundWindow() },
+            hidden: false,
             normal: tool != Tool::Quick,
             finished: false,
         })
@@ -98,6 +100,22 @@ impl Session {
     }
     pub fn on_monitor(&self, monitor: Monitor) -> bool {
         self.monitor.origin == monitor.origin
+    }
+    pub fn toggle_visibility(&mut self) -> Result<()> {
+        if self.hidden {
+            return self.select(self.tool);
+        }
+        self.commit_text()?;
+        self.cancel_drag()?;
+        self.toolbar.hover = None;
+        self.hidden = true;
+        let foreground = unsafe { GetForegroundWindow() };
+        show(self.bar, false);
+        show(self.ink, false);
+        if foreground == self.ink || foreground == self.bar {
+            activate(self.previous);
+        }
+        Ok(())
     }
     fn switch_monitor(&mut self, target: Monitor) -> Result<()> {
         if self.monitor == target {
@@ -228,6 +246,7 @@ impl Session {
         self.select_on(tool, self.monitor)
     }
     pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
+        self.hidden = false;
         self.commit_text()?;
         self.cancel_drag()?;
         self.switch_monitor(monitor)?;
@@ -523,6 +542,9 @@ impl Session {
     }
     pub fn process(&mut self, msg: &MSG) -> Result<bool> {
         let (hwnd, kind, key) = (msg.hwnd, msg.message, msg.wParam.0 as u16);
+        if self.hidden && kind != WM_TIMER {
+            return Ok(false);
+        }
         if self.editor.as_ref().is_some_and(|edit| edit.hwnd == hwnd) {
             if kind == WM_KEYDOWN && key == VK_ESCAPE.0 {
                 self.editor = None;
@@ -685,6 +707,33 @@ mod tests {
         assert!(!s.toolbar.collapsed() && !s.finished);
         assert_eq!((s.tool, s.color, s.heavy), (Tool::Marker, 1, true));
         assert!(s.board.can_undo() && s.board.items[0].marker);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_restores_the_original_monitor_toolbar_and_redo() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestHideInk"), None)?;
+        let bar = window(w!("YeogiPen.TestHideBar"), Some(ink))?;
+        let left = monitor(-32000, -32000, 720, 500, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Cursor, left)?;
+        let p = Pt::new(60., 60.);
+        for color in [COLORS[0], COLORS[1]] {
+            s.board.add_text(p, "필기", 24., color, p);
+        }
+        s.board.undo();
+        s.toolbar.toggle(left.work)?;
+        s.toggle_visibility()?;
+        assert!(s.hidden && !s.finished);
+        s.toggle_visibility()?;
+        assert!(!s.hidden && s.toolbar.collapsed() && s.on_monitor(left));
+        assert_eq!(s.board.items.len(), 1);
+        assert!(s.board.can_undo() && s.board.can_redo());
+        s.board.redo();
+        assert_eq!(s.board.items.len(), 2);
+        s.toggle_visibility()?;
+        assert!(!unsafe { IsWindowVisible(ink).as_bool() || IsWindowVisible(bar).as_bool() });
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
