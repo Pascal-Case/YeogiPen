@@ -198,13 +198,13 @@ impl Button {
         if vertical {
             return match self {
                 Grip => 24.,
-                Resume => 106.,
+                Resume => 118.,
                 _ => 42.,
             };
         }
         match self {
             Grip => 24.,
-            Resume => 286.,
+            Resume => 308.,
             ToolBtn(Cursor) => 106.,
             Menu(Page::Lines) => 68.,
             Menu(Page::Highlight | Page::Camera | Page::Tools | Page::Words | Page::Shapes) => 86.,
@@ -439,26 +439,30 @@ impl Toolbar {
                     )
                 };
                 if b == Resume {
-                    if !v {
-                        area.left += 151. * s;
+                    if v {
+                        area.top += 30. * s;
+                        g.color(FG, 1.);
+                        g.label("대기 중", 12. * s, p - Pt::new(0., 44.) * s)?;
+                    } else {
+                        area.left += 173. * s;
                     }
                     g.color(MINT, 1.);
                     g.box_area(area, 9. * s, 0.);
                     g.color(0x102c29, 1.);
                     if v {
-                        icon(g, p - Pt::new(0., 24.) * s, s, ToolBtn(Pen));
-                        g.label("여기펜", 13. * s, p + Pt::new(0., 4.) * s)?;
-                        g.label("사용", 13. * s, p + Pt::new(0., 24.) * s)?;
+                        icon(g, p - Pt::new(0., 7.) * s, s, ToolBtn(Pen));
+                        g.label("여기펜", 13. * s, p + Pt::new(0., 17.) * s)?;
+                        g.label("사용", 13. * s, p + Pt::new(0., 36.) * s)?;
                     } else {
-                        icon(g, p + Pt::new(34., 0.) * s, s, ToolBtn(Pen));
-                        g.label("여기펜 사용", 14. * s, p + Pt::new(90., 0.) * s)?;
+                        icon(g, p + Pt::new(45., 0.) * s, s, ToolBtn(Pen));
+                        g.label("여기펜 사용", 14. * s, p + Pt::new(101., 0.) * s)?;
                         g.color(FG, 1.);
                         g.label("여기펜 대기 중", 14. * s, p - Pt::new(68., 9.) * s)?;
                         g.color(0xc3d1dd, 1.);
                         g.label(
                             "다른 앱을 사용할 수 있어요",
                             12. * s,
-                            p - Pt::new(68., 10.) * s,
+                            p + Pt::new(-68., 10.) * s,
                         )?;
                     }
                     continue;
@@ -495,7 +499,7 @@ impl Toolbar {
                                         | Page::Highlight
                                 )
                         );
-                    let sub = matches!(b,Menu(page) if page!=Page::More);
+                    let sub = matches!(b, Menu(page) if page != Page::More);
                     let pos = if text {
                         p - Pt::new(w / 2. - 18., 0.) * s
                     } else if sub {
@@ -541,6 +545,7 @@ impl Toolbar {
                         )?;
                     }
                     if sub {
+                        g.color(if active { MINT } else { FG }, 1.);
                         let d = if v {
                             Pt::new(17., 0.)
                         } else {
