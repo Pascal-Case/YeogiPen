@@ -297,6 +297,17 @@ impl Surface {
         }
         Ok(())
     }
+    pub fn number(&self, center: Pt, diameter: f32, color: u32, number: u32) -> Result<()> {
+        let label = number.to_string();
+        let font = diameter * 0.58;
+        let width = self.measure(&label, font, 1000.)?.X;
+        self.color(0x101a29, 1.);
+        self.disk(center, diameter * 0.5);
+        self.color(color, 1.);
+        self.disk(center, diameter * 0.45);
+        self.color(0x101a29, 1.);
+        self.label(&label, font * (diameter * 0.74 / width).min(1.), center)
+    }
     pub fn element(&self, el: &Element, opacity: f32) -> Result<()> {
         let o = el.offset;
         let size = el.size;
@@ -317,6 +328,7 @@ impl Surface {
                 1.,
                 size,
             ),
+            Shape::Number(n) => self.number(o, size, el.color, *n)?,
             Shape::Text { value, extent } => {
                 let gap = (size * 0.24).round();
                 let bg = rect(

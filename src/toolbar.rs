@@ -55,12 +55,12 @@ impl Button {
         match self {
             Grip => "다른 모니터로 끌어 이동",
             ToolBtn(Cursor) => "커서  V  ·  원래 화면 조작",
-            ToolBtn(Quick) => "한 번 짚기  ·  3초 후 사라짐  ·  V 커서",
+            ToolBtn(Quick | Laser) => "한 번 짚기  ·  우클릭 또는 L 레이저 포인터",
             ToolBtn(Pen) => "펜  P",
             ToolBtn(Marker) => "형광펜  H",
             ToolBtn(Arrow) => "화살표  A",
             ToolBtn(Rect) => "사각형  R",
-            ToolBtn(Text) => "텍스트 상자  T",
+            ToolBtn(Text | Number) => "텍스트 T  ·  Shift+클릭 또는 N 번호  ·  Shift+N 번호 초기화",
             ToolBtn(Move) => "요소 이동  M",
             ToolBtn(Eraser) => "지우개  E",
             Color(0) => "빨강  1",
@@ -70,7 +70,7 @@ impl Button {
             Undo => "실행 취소  Ctrl+Z",
             Redo => "다시 실행  Ctrl+Y",
             Clear => "모두 지우기  Del",
-            Capture => "이 화면과 필기 저장  Ctrl+S",
+            Capture => "저장 Ctrl+S  ·  영역 저장 Ctrl+Shift+S  ·  영역 복사 Ctrl+Shift+C",
             Collapse => "도구 막대 접기  Tab",
             Quit => "여기펜 완전히 종료",
         }
@@ -209,6 +209,8 @@ impl Toolbar {
             return icon.present(hwnd, self.origin);
         }
         let s = self.scale;
+        let numbering = tool == Number;
+        let tool = if numbering { Text } else { tool };
         let width = self.surface.bitmap.size.cx as f32;
         self.surface.paint(hwnd, self.origin, false, |g| {
             let bounds = rect(s, 43. * s, width - 2. * s, 58. * s);
@@ -219,11 +221,11 @@ impl Toolbar {
             for b in ORDER {
                 let x = b.center() * s;
                 let pos = Pt::new(x, ROW * s);
-                let active = b == ToolBtn(tool);
+                let active = b == ToolBtn(tool) || (b == ToolBtn(Quick) && tool == Laser);
                 let dim = match b {
                     Undo => !board.can_undo(),
                     Redo => !board.can_redo(),
-                    Clear => board.items.is_empty(),
+                    Clear => board.items.is_empty() && board.next_number() == 1,
                     _ => false,
                 };
                 if b.gap() > 0. {
@@ -244,6 +246,14 @@ impl Toolbar {
                 g.color(if active { MINT } else { FG }, if dim { 0.34 } else { 1. });
                 match b {
                     Quit => g.label("앱 종료", 14. * s, pos)?,
+                    ToolBtn(Quick) if tool == Laser => {
+                        g.color(COLORS[color], 0.4);
+                        g.disk(pos, 11. * s);
+                        g.color(COLORS[color], 1.);
+                        g.disk(pos, 6. * s);
+                        g.color(0xffffff, 1.);
+                        g.disk(pos, 2.5 * s);
+                    }
                     Grip => {
                         g.color(0x91a4bc, 1.);
                         for u in [-3., 3.] {
@@ -261,6 +271,9 @@ impl Toolbar {
                         }
                         g.color(COLORS[i], 1.);
                         g.disk(pos, 9.5 * s);
+                    }
+                    ToolBtn(Text) if numbering => {
+                        g.number(pos, 26. * s, COLORS[color], board.next_number())?
                     }
                     Size => {
                         if heavy {

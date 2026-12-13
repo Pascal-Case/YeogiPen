@@ -1,6 +1,6 @@
 use crate::{
     board::{Board, COLORS, Element, Pt, Tool},
-    capture::{self, Picture},
+    capture::{self, Destination, Picture},
     native::*,
     render::Surface,
     toolbar::{Button, Toolbar},
@@ -24,20 +24,27 @@ pub struct Session {
     layer: Surface,
     toolbar: Toolbar,
     bar_drag: Option<BarDrag>,
+    selection: Option<capture::Selection>,
+    copied: bool,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
     flashes: Vec<Flash>,
+    laser: LaserTrail,
     tool: Tool,
     color: usize,
     heavy: bool,
     previous: HWND,
+    pub hidden: bool,
     pub normal: bool,
     pub finished: bool,
 }
 
 const FADE_TIMER: usize = 1;
+const LASER_TIMER: usize = 3;
+const TRAIL_TIME: Duration = Duration::from_millis(220);
 const RESTACK: usize = 2;
+const COPY_NOTICE: usize = 4;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
 const FRAME_TIME: Duration = Duration::from_millis(16);
@@ -50,6 +57,51 @@ struct BarDrag {
 struct Flash {
     stroke: Element,
     expires: Instant,
+}
+
+#[derive(Default)]
+struct LaserTrail {
+    head: Option<Pt>,
+    tail: std::collections::VecDeque<(Pt, Instant)>,
+}
+
+impl LaserTrail {
+    fn move_to(&mut self, p: Pt, now: Instant) {
+        if let Some(old) = self.head.replace(p) {
+            if old == p {
+                return;
+            }
+            self.tail.push_back((old, now));
+        }
+    }
+    fn expire(&mut self, now: Instant) {
+        while self
+            .tail
+            .front()
+            .is_some_and(|(_, t)| now.duration_since(*t) >= TRAIL_TIME)
+        {
+            self.tail.pop_front();
+        }
+    }
+    fn paint(&self, g: &Surface, now: Instant, scale: f32, color: u32) {
+        let Some(p) = self.head else { return };
+        let mut next = p;
+        for &(point, time) in self.tail.iter().rev() {
+            let f =
+                (1. - now.duration_since(time).as_secs_f32() / TRAIL_TIME.as_secs_f32()).max(0.);
+            if f > 0. {
+                g.color(color, 0.72 * f);
+                g.line(point, next, scale * (1. + 5. * f));
+            }
+            next = point;
+        }
+        for (r, alpha) in [(16., 0.13), (11., 0.32), (6., 1.)] {
+            g.color(color, alpha);
+            g.disk(p, r * scale);
+        }
+        g.color(0xffffff, 1.);
+        g.disk(p, 2.7 * scale);
+    }
 }
 
 impl Flash {
@@ -78,15 +130,19 @@ impl Session {
             layer: Surface::new(monitor.size)?,
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
             bar_drag: None,
+            selection: None,
+            copied: false,
             monitor,
             board: Board::default(),
             other_boards: HashMap::new(),
             editor: None,
             flashes: vec![],
+            laser: LaserTrail::default(),
             tool,
             color: 0,
             heavy: false,
             previous: unsafe { GetForegroundWindow() },
+            hidden: false,
             normal: tool != Tool::Quick,
             finished: false,
         })
@@ -98,6 +154,22 @@ impl Session {
     }
     pub fn on_monitor(&self, monitor: Monitor) -> bool {
         self.monitor.origin == monitor.origin
+    }
+    pub fn toggle_visibility(&mut self) -> Result<()> {
+        if self.hidden {
+            return self.select(self.tool);
+        }
+        self.commit_text()?;
+        self.cancel_drag()?;
+        self.toolbar.hover = None;
+        self.hidden = true;
+        let foreground = unsafe { GetForegroundWindow() };
+        show(self.bar, false);
+        show(self.ink, false);
+        if foreground == self.ink || foreground == self.bar {
+            activate(self.previous);
+        }
+        Ok(())
     }
     fn switch_monitor(&mut self, target: Monitor) -> Result<()> {
         if self.monitor == target {
@@ -133,10 +205,27 @@ impl Session {
                 for item in self.board.items.iter().chain(&self.board.preview) {
                     g.element(item, 1.)?;
                 }
+                if let Some(selection) = &self.selection {
+                    selection.paint(g, self.monitor.scale)?;
+                }
+                if self.copied {
+                    let s = self.monitor.scale;
+                    let x = self.monitor.size.cx as f32 / 2.;
+                    g.color(0x101a29, 0.97);
+                    g.box_area(
+                        crate::render::rect(x - 116. * s, 30. * s, 232. * s, 38. * s),
+                        8. * s,
+                        0.,
+                    );
+                    g.color(0x82f2d0, 1.);
+                    g.label("클립보드에 복사했습니다", 14. * s, Pt::new(x, 49. * s))?;
+                }
                 let now = Instant::now();
                 for flash in &self.flashes {
                     g.element(&flash.stroke, flash.opacity(now))?;
                 }
+                self.laser
+                    .paint(g, now, self.monitor.scale, COLORS[self.color]);
                 Ok(())
             },
         )
@@ -190,7 +279,14 @@ impl Session {
         Ok(())
     }
     fn cancel_drag(&mut self) -> Result<()> {
+        if self.laser.head.is_some() {
+            self.stop_laser();
+            self.paint_layer()?;
+        }
         self.board.cancel();
+        if self.selection.take().is_some() {
+            show(self.bar, self.normal);
+        }
         self.end_bar_drag(None)?;
         unsafe {
             if GetCapture() == self.ink {
@@ -228,6 +324,7 @@ impl Session {
         self.select_on(tool, self.monitor)
     }
     pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
+        self.hidden = false;
         self.commit_text()?;
         self.cancel_drag()?;
         self.switch_monitor(monitor)?;
@@ -262,11 +359,15 @@ impl Session {
         let pair = match self.tool {
             Tool::Marker => [19., 32.],
             Tool::Text => [24., 36.],
+            Tool::Number => [34., 46.],
             _ => [4., 8.],
         };
         pair[self.heavy as usize] * self.monitor.scale
     }
     fn begin(&mut self, point: Pt) -> Result<()> {
+        if self.tool == Tool::Laser {
+            return Ok(());
+        }
         if self.tool == Tool::Cursor {
             return Ok(());
         }
@@ -285,6 +386,10 @@ impl Session {
         } else {
             self.board
                 .begin(self.tool, point, color, self.width(), self.monitor.scale);
+            if self.tool == Tool::Number {
+                self.paint_layer()?;
+                return self.paint_bar();
+            }
             if self.board.dragging() {
                 unsafe {
                     SetCapture(self.ink);
@@ -312,6 +417,43 @@ impl Session {
         self.paint_layer()?;
         self.paint_bar()
     }
+    fn stop_laser(&mut self) {
+        self.laser = LaserTrail::default();
+        unsafe {
+            let _ = KillTimer(Some(self.ink), LASER_TIMER);
+        }
+    }
+    fn point_laser(&mut self, p: Pt) -> Result<()> {
+        if self.laser.head.is_none() {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.ink,
+                ..Default::default()
+            };
+            unsafe {
+                TrackMouseEvent(&mut track)?;
+            }
+        }
+        let idle = self.laser.tail.is_empty();
+        self.laser.move_to(p, Instant::now());
+        if idle {
+            if !self.laser.tail.is_empty()
+                && unsafe {
+                    SetTimer(
+                        Some(self.ink),
+                        LASER_TIMER,
+                        FRAME_TIME.as_millis() as u32,
+                        None,
+                    )
+                } == 0
+            {
+                return Err(Error::from_thread());
+            }
+            self.paint_layer()?;
+        }
+        Ok(())
+    }
     fn clear_flashes(&mut self) {
         self.flashes.clear();
         unsafe {
@@ -334,7 +476,71 @@ impl Session {
         }
         self.paint_layer()
     }
-    fn capture(&mut self) -> Result<()> {
+    fn start_selection(&mut self, destination: Destination) -> Result<()> {
+        if !self.normal {
+            return Ok(());
+        }
+        self.cancel_drag()?;
+        self.toolbar.hover = None;
+        self.copied = false;
+        self.selection = Some(capture::Selection {
+            destination,
+            drag: None,
+        });
+        show(self.bar, false);
+        set_input(self.ink, false, IDC_CROSS)?;
+        self.paint_layer()
+    }
+    fn end_selection(&mut self, region: Option<RECT>) -> Result<()> {
+        let Some(selection) = self.selection.take() else {
+            return Ok(());
+        };
+        self.cancel_drag()?;
+        // Restore the original tool and repaint without the selection before compositing.
+        self.select(self.tool)?;
+        if let Some(area) = region {
+            self.capture(Some(area), selection.destination)?;
+        }
+        Ok(())
+    }
+    fn selection_input(&mut self, msg: &MSG, p: Pt) -> Result<bool> {
+        let Some(selection) = self.selection.as_mut() else {
+            return Ok(false);
+        };
+        match msg.message {
+            WM_LBUTTONDOWN => {
+                selection.drag = Some((p, p));
+                unsafe {
+                    SetCapture(self.ink);
+                }
+            }
+            WM_MOUSEMOVE => {
+                if let Some((_, end)) = &mut selection.drag {
+                    *end = p;
+                    self.paint_layer()?;
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some((_, end)) = &mut selection.drag {
+                    *end = p;
+                    let area = selection.bounds(self.monitor.size);
+                    self.end_selection(area)?;
+                }
+            }
+            WM_KEYDOWN => {
+                if msg.wParam.0 as u16 == VK_ESCAPE.0 {
+                    self.end_selection(None)?;
+                }
+            }
+            WM_RBUTTONDOWN => self.end_selection(None)?,
+            CAPTURE_LOST if selection.drag.is_some() && unsafe { GetCapture() } != self.ink => {
+                self.end_selection(None)?
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    fn capture(&mut self, region: Option<RECT>, destination: Destination) -> Result<()> {
         self.toolbar.hover = None;
         show(self.bar, false);
         show(self.ink, false);
@@ -342,7 +548,16 @@ impl Session {
         show(self.ink, true);
         let outcome = (|| {
             let picture = picture?;
-            if let Some(path) = capture::choose_path(self.ink)? {
+            let picture = if let Some(area) = region {
+                picture.crop(area)
+            } else {
+                picture
+            };
+            if destination == Destination::Clipboard {
+                picture.copy_to_clipboard(self.ink)?;
+                self.copied = unsafe { SetTimer(Some(self.ink), COPY_NOTICE, 1300, None) } != 0;
+                self.paint_layer()?;
+            } else if let Some(path) = capture::choose_path(self.ink)? {
                 picture
                     .save(&path)
                     .map_err(|e| Error::new(E_FAIL, format!("PNG를 저장할 수 없습니다.\n{e}")))?;
@@ -350,9 +565,14 @@ impl Session {
             Ok::<(), Error>(())
         })();
         if let Err(e) = outcome {
-            alert(&format!("화면 캡처를 완료하지 못했습니다.\n{e}"));
+            let message = if destination == Destination::Clipboard {
+                "클립보드에 복사할 수 없습니다. 잠시 후 다시 시도하세요."
+            } else {
+                "화면 캡처를 완료하지 못했습니다."
+            };
+            alert(&format!("{message}\n{e}"));
         }
-        show(self.bar, true);
+        show(self.bar, self.normal);
         if self.tool == Tool::Cursor {
             self.return_to_desktop()?;
         } else {
@@ -398,8 +618,9 @@ impl Session {
                 self.clear_flashes();
             }
             Capture => {
+                self.copied = false;
                 self.paint_layer()?;
-                return self.capture();
+                return self.capture(None, Destination::Png);
             }
             Quit => {
                 unsafe { PostQuitMessage(0) };
@@ -436,6 +657,8 @@ impl Session {
                 b'Z' if key_down(VK_SHIFT) => Redo,
                 b'Z' => Undo,
                 b'Y' => Redo,
+                b'S' if key_down(VK_SHIFT) => return self.start_selection(Destination::Png),
+                b'C' if key_down(VK_SHIFT) => return self.start_selection(Destination::Clipboard),
                 b'S' => Capture,
                 _ => return Ok(()),
             }
@@ -443,12 +666,18 @@ impl Session {
             match key as u8 {
                 b'\t' if self.normal => Collapse,
                 b'V' => ToolBtn(Tool::Cursor),
+                b'L' => ToolBtn(Tool::Laser),
                 b'P' => ToolBtn(Tool::Pen),
                 b'H' => ToolBtn(Tool::Marker),
                 b'A' => ToolBtn(Tool::Arrow),
                 b'R' => ToolBtn(Tool::Rect),
                 b'E' => ToolBtn(Tool::Eraser),
                 b'M' => ToolBtn(Tool::Move),
+                b'N' if key_down(VK_SHIFT) => {
+                    self.board.reset_numbering();
+                    return self.select(Tool::Number);
+                }
+                b'N' => ToolBtn(Tool::Number),
                 b'T' => ToolBtn(Tool::Text),
                 b'1'..=b'3' => Color(key as usize - b'1' as usize),
                 b'B' => Size,
@@ -523,6 +752,9 @@ impl Session {
     }
     pub fn process(&mut self, msg: &MSG) -> Result<bool> {
         let (hwnd, kind, key) = (msg.hwnd, msg.message, msg.wParam.0 as u16);
+        if self.hidden && kind != WM_TIMER {
+            return Ok(false);
+        }
         if self.editor.as_ref().is_some_and(|edit| edit.hwnd == hwnd) {
             if kind == WM_KEYDOWN && key == VK_ESCAPE.0 {
                 self.editor = None;
@@ -543,8 +775,15 @@ impl Session {
         let p = position(msg.lParam);
         if hwnd == self.bar {
             match kind {
+                WM_RBUTTONDOWN if self.toolbar.hit(p) == Some(Button::ToolBtn(Tool::Quick)) => {
+                    self.select(Tool::Laser)?;
+                }
                 WM_LBUTTONDOWN => {
                     if let Some(b) = self.toolbar.hit(p) {
+                        if b == Button::ToolBtn(Tool::Text) && key_down(VK_SHIFT) {
+                            self.select(Tool::Number)?;
+                            return Ok(true);
+                        }
                         self.action(b, p)?;
                     }
                 }
@@ -561,6 +800,9 @@ impl Session {
                 _ => return Ok(false),
             }
         } else if hwnd == self.ink {
+            if self.selection.is_some() && self.selection_input(msg, p)? {
+                return Ok(true);
+            }
             match kind {
                 WM_LBUTTONDOWN => self.begin(p)?,
                 WM_MOUSEMOVE if self.board.dragging() => {
@@ -568,6 +810,20 @@ impl Session {
                     self.paint_layer()?;
                 }
                 WM_LBUTTONUP => self.release(p)?,
+                WM_MOUSEMOVE if self.tool == Tool::Laser => self.point_laser(p)?,
+                WM_MOUSELEAVE if self.tool == Tool::Laser => {
+                    self.stop_laser();
+                    self.paint_layer()?;
+                }
+                WM_TIMER if msg.wParam.0 == LASER_TIMER && self.laser.head.is_some() => {
+                    self.laser.expire(Instant::now());
+                    if self.laser.tail.is_empty() {
+                        unsafe {
+                            let _ = KillTimer(Some(self.ink), LASER_TIMER);
+                        }
+                    }
+                    self.paint_layer()?;
+                }
                 WM_KEYDOWN if self.tool != Tool::Cursor || self.bar_drag.is_some() => {
                     if msg.lParam.0 & (1 << 30) == 0 {
                         self.key(key)?;
@@ -575,6 +831,13 @@ impl Session {
                 }
                 WM_TIMER if msg.wParam.0 == FADE_TIMER => self.update_flashes()?,
                 WM_TIMER if msg.wParam.0 == RESTACK => self.restack()?,
+                WM_TIMER if msg.wParam.0 == COPY_NOTICE => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.ink), COPY_NOTICE);
+                    }
+                    self.copied = false;
+                    self.paint_layer()?;
+                }
                 CAPTURE_LOST if self.board.dragging() && unsafe { GetCapture() } != hwnd => {
                     self.board.cancel();
                     self.paint_layer()?;
@@ -593,6 +856,7 @@ impl Drop for Session {
         let _ = self.cancel_drag();
         self.clear_flashes();
         unsafe {
+            let _ = KillTimer(Some(self.ink), COPY_NOTICE);
             let _ = KillTimer(Some(self.ink), RESTACK);
             let restore = GetForegroundWindow() == self.ink;
             show(self.bar, false);
@@ -609,6 +873,40 @@ mod tests {
     use super::*;
     use windows::core::w;
 
+    #[test]
+    fn numbered_clicks_render_and_resume_per_monitor() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestNumberInk"), None)?;
+        let bar = window(w!("YeogiPen.TestNumberBar"), Some(ink))?;
+        let left = monitor(-900, -50, 900, 600, 1.5);
+        let right = monitor(0, 0, 1024, 768, 1.);
+        let mut s = Session::new(ink, bar, Tool::Number, left)?;
+        let p = Pt::new(100., 100.);
+        s.begin(p)?;
+        assert_eq!(s.board.next_number(), 2);
+        assert_eq!(s.board.items[0].size, 51.);
+        assert!(
+            s.layer
+                .bitmap
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] == 255)
+        );
+        s.switch_monitor(right)?;
+        assert_eq!(s.board.next_number(), 1);
+        s.begin(p)?;
+        s.begin(Pt::new(200., 200.))?;
+        s.switch_monitor(left)?;
+        assert_eq!(s.board.next_number(), 2);
+        s.board.reset_numbering();
+        s.switch_monitor(right)?;
+        assert_eq!(s.board.next_number(), 3);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
     fn monitor(x: i32, y: i32, width: i32, height: i32, scale: f32) -> Monitor {
         Monitor {
             origin: POINT { x, y },
@@ -624,6 +922,23 @@ mod tests {
             },
             scale,
         }
+    }
+
+    #[test]
+    fn laser_fades_to_a_steady_point_without_recording_ink() {
+        let mut trail = LaserTrail::default();
+        let t = Instant::now();
+        let p = Pt::new(25., 30.);
+        trail.move_to(Pt::default(), t);
+        trail.move_to(p, t);
+        trail.move_to(p, t);
+        assert_eq!(trail.tail.len(), 1);
+        trail.expire(t + TRAIL_TIME);
+        assert!(trail.tail.is_empty());
+        assert_eq!(trail.head, Some(p));
+        let mut board = Board::default();
+        board.begin(Tool::Laser, p, COLORS[0], 4., 1.);
+        assert!(!board.dragging() && !board.can_undo());
     }
 
     #[test]
@@ -664,6 +979,34 @@ mod tests {
     }
 
     #[test]
+    fn escape_cancels_region_and_preserves_history_and_tool() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestRegionInk"), None)?;
+        let bar = window(w!("YeogiPen.TestRegionBar"), Some(ink))?;
+        let display = monitor(-32000, -32000, 800, 600, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Marker, display)?;
+        let p = Pt::new(40., 50.);
+        s.board.add_text(p, "예시", 24., COLORS[0], p);
+        s.start_selection(Destination::Png)?;
+        let msg = MSG {
+            hwnd: ink,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_ESCAPE.0 as usize),
+            ..Default::default()
+        };
+        assert!(s.process(&msg)?);
+        assert!(s.selection.is_none());
+        s.start_selection(Destination::Clipboard)?;
+        assert!(s.process(&msg)?);
+        assert!(!s.copied);
+        assert!(s.selection.is_none() && !s.finished && s.board.can_undo());
+        assert_eq!(s.board.items.len(), 1);
+        assert_eq!(s.tool, Tool::Marker);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
     fn folding_and_switching_displays_preserves_drawing_state() -> Result<()> {
         let ink = window(w!("YeogiPen.TestFoldInk"), None)?;
         let bar = window(w!("YeogiPen.TestFoldBar"), Some(ink))?;
@@ -685,6 +1028,33 @@ mod tests {
         assert!(!s.toolbar.collapsed() && !s.finished);
         assert_eq!((s.tool, s.color, s.heavy), (Tool::Marker, 1, true));
         assert!(s.board.can_undo() && s.board.items[0].marker);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_restores_the_original_monitor_toolbar_and_redo() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestHideInk"), None)?;
+        let bar = window(w!("YeogiPen.TestHideBar"), Some(ink))?;
+        let left = monitor(-32000, -32000, 720, 500, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Cursor, left)?;
+        let p = Pt::new(60., 60.);
+        for color in [COLORS[0], COLORS[1]] {
+            s.board.add_text(p, "필기", 24., color, p);
+        }
+        s.board.undo();
+        s.toolbar.toggle(left.work)?;
+        s.toggle_visibility()?;
+        assert!(s.hidden && !s.finished);
+        s.toggle_visibility()?;
+        assert!(!s.hidden && s.toolbar.collapsed() && s.on_monitor(left));
+        assert_eq!(s.board.items.len(), 1);
+        assert!(s.board.can_undo() && s.board.can_redo());
+        s.board.redo();
+        assert_eq!(s.board.items.len(), 2);
+        s.toggle_visibility()?;
+        assert!(!unsafe { IsWindowVisible(ink).as_bool() || IsWindowVisible(bar).as_bool() });
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())

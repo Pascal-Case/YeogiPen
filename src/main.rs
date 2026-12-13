@@ -40,7 +40,7 @@ fn run() -> Result<()> {
         let ink = window(INK_CLASS, None)?;
         let bar = window(BAR_CLASS, Some(ink))?;
         let mut tray = Tray::new(ink)?;
-        if !tray.toggle_key || !tray.quick_key {
+        if !tray.toggle_key || !tray.quick_key || !tray.visibility_key {
             alert(
                 "다른 앱에서 단축키를 사용 중입니다. 알림 영역의 여기펜 아이콘으로도 시작할 수 있습니다.",
             );
@@ -58,7 +58,9 @@ fn run() -> Result<()> {
                 START => 4,
                 TRAY_ACTION if msg.hwnd == ink => match msg.lParam.0 as u32 {
                     WM_LBUTTONUP => 1,
-                    WM_RBUTTONUP | WM_CONTEXTMENU => tray.menu(active.is_some())?,
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        tray.menu(active.is_some(), active.as_ref().is_some_and(|s| s.hidden))?
+                    }
                     _ => 0,
                 },
                 READD_TRAY if msg.hwnd == ink => {
@@ -72,6 +74,11 @@ fn run() -> Result<()> {
                 _ => 0,
             };
             match command {
+                TOGGLE_VISIBILITY => {
+                    if let Some(s) = &mut active {
+                        s.toggle_visibility()?;
+                    }
+                }
                 1 | 2 | 4 => {
                     let monitor = Monitor::at_pointer()?;
                     let tool = if command == 2 { Tool::Quick } else { Tool::Pen };
@@ -79,7 +86,7 @@ fn run() -> Result<()> {
                         Some(s)
                             if command == 1
                                 && (msg.message == TRAY_ACTION
-                                    || (s.normal && s.on_monitor(monitor))) =>
+                                    || (!s.hidden && s.normal && s.on_monitor(monitor))) =>
                         {
                             active = None
                         }
