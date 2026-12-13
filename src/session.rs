@@ -35,6 +35,7 @@ pub struct Session {
     color: usize,
     heavy: bool,
     previous: HWND,
+    holding_space: bool,
     pub hidden: bool,
     pub normal: bool,
     pub finished: bool,
@@ -44,6 +45,7 @@ const FADE_TIMER: usize = 1;
 const LASER_TIMER: usize = 3;
 const TRAIL_TIME: Duration = Duration::from_millis(220);
 const RESTACK: usize = 2;
+const SPACE_TIMER: usize = 5;
 const COPY_NOTICE: usize = 4;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
@@ -142,6 +144,7 @@ impl Session {
             color: 0,
             heavy: false,
             previous: unsafe { GetForegroundWindow() },
+            holding_space: false,
             hidden: false,
             normal: tool != Tool::Quick,
             finished: false,
@@ -159,6 +162,7 @@ impl Session {
         if self.hidden {
             return self.select(self.tool);
         }
+        self.stop_space();
         self.commit_text()?;
         self.cancel_drag()?;
         self.toolbar.hover = None;
@@ -259,7 +263,7 @@ impl Session {
     fn restack(&self) -> Result<()> {
         unsafe {
             let _ = KillTimer(Some(self.ink), RESTACK);
-            if self.tool != Tool::Cursor {
+            if self.tool != Tool::Cursor && !self.holding_space {
                 return Ok(());
             }
             for window in [self.ink, self.bar] {
@@ -324,6 +328,7 @@ impl Session {
         self.select_on(tool, self.monitor)
     }
     pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
+        self.stop_space();
         self.hidden = false;
         self.commit_text()?;
         self.cancel_drag()?;
@@ -631,8 +636,48 @@ impl Session {
         self.paint_layer()?;
         self.paint_bar()
     }
+    fn start_space(&mut self) -> Result<()> {
+        if !self.normal
+            || self.tool == Tool::Cursor
+            || self.hidden
+            || self.holding_space
+            || self.board.dragging()
+            || self.bar_drag.is_some()
+            || self.editor.is_some()
+            || self.selection.is_some()
+        {
+            return Ok(());
+        }
+        self.cancel_drag()?;
+        // The app below can take foreground focus before Space is released.
+        // Check only this key and only while the temporary cursor is active.
+        if unsafe { SetTimer(Some(self.ink), SPACE_TIMER, 25, None) } == 0 {
+            return Ok(());
+        }
+        self.holding_space = true;
+        self.toolbar.hover = None;
+        set_input(self.ink, true, IDC_ARROW)?;
+        show(self.bar, false);
+        self.return_to_desktop()
+    }
+    fn stop_space(&mut self) {
+        if std::mem::take(&mut self.holding_space) {
+            unsafe {
+                let _ = KillTimer(Some(self.ink), SPACE_TIMER);
+            }
+        }
+    }
+    fn release_space(&mut self) -> Result<()> {
+        if self.holding_space {
+            self.select(self.tool)?;
+        }
+        Ok(())
+    }
     fn key(&mut self, key: u16) -> Result<()> {
         use Button::*;
+        if key == VK_SPACE.0 && !key_down(VK_CONTROL) {
+            return self.start_space();
+        }
         if key == VK_ESCAPE.0 {
             if self.board.dragging() || self.bar_drag.is_some() {
                 self.cancel_drag()?;
@@ -758,6 +803,24 @@ impl Session {
         if self.hidden && kind != WM_TIMER {
             return Ok(false);
         }
+        if self.holding_space {
+            match kind {
+                WM_TIMER if msg.wParam.0 == SPACE_TIMER => {
+                    if unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } >= 0 {
+                        self.release_space()?;
+                    }
+                    return Ok(true);
+                }
+                WM_KEYUP if key == VK_SPACE.0 => {
+                    self.release_space()?;
+                    return Ok(true);
+                }
+                WM_KEYDOWN | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN => {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
         if self.editor.as_ref().is_some_and(|edit| edit.hwnd == hwnd) {
             if kind == WM_KEYDOWN && key == VK_ESCAPE.0 {
                 self.editor = None;
@@ -873,6 +936,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop_space();
         self.editor = None;
         let _ = self.cancel_drag();
         self.clear_flashes();
@@ -893,6 +957,36 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use windows::core::w;
+
+    #[test]
+    fn held_space_restores_tool_and_cannot_reopen_hidden_ink() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestSpaceInk"), None)?;
+        let bar = window(w!("YeogiPen.TestSpaceBar"), Some(ink))?;
+        let display = monitor(-900, 0, 900, 600, 1.25);
+        let mut s = Session::new(ink, bar, Tool::Marker, display)?;
+        s.color = 2;
+        s.heavy = true;
+        let p = Pt::new(120., 130.);
+        s.board.begin(Tool::Pen, p, 0, 4., 1.);
+        s.start_space()?;
+        assert!(s.board.dragging() && !s.holding_space);
+        s.board.finish(p);
+        s.start_space()?;
+        s.start_space()?;
+        assert!(s.holding_space);
+        s.release_space()?;
+        assert!(!s.holding_space && s.on_monitor(display));
+        assert_eq!((s.tool, s.color, s.heavy), (Tool::Marker, 2, true));
+        s.board.undo();
+        assert!(s.board.items.is_empty());
+        s.start_space()?;
+        s.toggle_visibility()?;
+        s.release_space()?;
+        assert!(s.hidden && !s.holding_space);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
 
     #[test]
     fn numbered_clicks_render_and_resume_per_monitor() -> Result<()> {
