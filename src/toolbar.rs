@@ -60,7 +60,7 @@ impl Button {
             ToolBtn(Marker) => "형광펜  H",
             ToolBtn(Arrow) => "화살표  A",
             ToolBtn(Rect) => "사각형  R",
-            ToolBtn(Text) => "텍스트 상자  T",
+            ToolBtn(Text | Number) => "텍스트 T  ·  Shift+클릭 또는 N 번호  ·  Shift+N 번호 초기화",
             ToolBtn(Move) => "요소 이동  M",
             ToolBtn(Eraser) => "지우개  E",
             Color(0) => "빨강  1",
@@ -209,6 +209,8 @@ impl Toolbar {
             return icon.present(hwnd, self.origin);
         }
         let s = self.scale;
+        let numbering = tool == Number;
+        let tool = if numbering { Text } else { tool };
         let width = self.surface.bitmap.size.cx as f32;
         self.surface.paint(hwnd, self.origin, false, |g| {
             let bounds = rect(s, 43. * s, width - 2. * s, 58. * s);
@@ -223,7 +225,7 @@ impl Toolbar {
                 let dim = match b {
                     Undo => !board.can_undo(),
                     Redo => !board.can_redo(),
-                    Clear => board.items.is_empty(),
+                    Clear => board.items.is_empty() && board.next_number() == 1,
                     _ => false,
                 };
                 if b.gap() > 0. {
@@ -269,6 +271,9 @@ impl Toolbar {
                         }
                         g.color(COLORS[i], 1.);
                         g.disk(pos, 9.5 * s);
+                    }
+                    ToolBtn(Text) if numbering => {
+                        g.number(pos, 26. * s, COLORS[color], board.next_number())?
                     }
                     Size => {
                         if heavy {
