@@ -356,6 +356,36 @@ impl Drop for Tray {
     }
 }
 
+pub fn shape_menu(
+    owner: HWND,
+    choices: [(&str, crate::board::Tool); 2],
+) -> Result<Option<crate::board::Tool>> {
+    unsafe {
+        let p = mouse()?;
+        let menu = CreatePopupMenu()?;
+        let result = (|| {
+            for (i, (label, _)) in choices.iter().enumerate() {
+                AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(*label))?;
+            }
+            let _ = SetForegroundWindow(owner);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                p.x,
+                p.y,
+                Some(0),
+                owner,
+                None,
+            );
+            Ok(choices
+                .get(cmd.0.wrapping_sub(1) as usize)
+                .map(|item| item.1))
+        })();
+        let _ = DestroyMenu(menu);
+        result
+    }
+}
+
 pub struct Editor {
     pub hwnd: HWND,
     font: HFONT,

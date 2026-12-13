@@ -671,6 +671,7 @@ impl Session {
                 b'H' => ToolBtn(Tool::Marker),
                 b'A' => ToolBtn(Tool::Arrow),
                 b'R' => ToolBtn(Tool::Rect),
+                b'O' => ToolBtn(Tool::Ellipse),
                 b'E' => ToolBtn(Tool::Eraser),
                 b'M' => ToolBtn(Tool::Move),
                 b'N' if key_down(VK_SHIFT) => {
@@ -775,8 +776,18 @@ impl Session {
         let p = position(msg.lParam);
         if hwnd == self.bar {
             match kind {
-                WM_RBUTTONDOWN if self.toolbar.hit(p) == Some(Button::ToolBtn(Tool::Quick)) => {
-                    self.select(Tool::Laser)?;
+                WM_RBUTTONDOWN => {
+                    let tool = match self.toolbar.hit(p) {
+                        Some(Button::ToolBtn(Tool::Quick)) => Some(Tool::Laser),
+                        Some(Button::ToolBtn(Tool::Rect)) => shape_menu(
+                            self.ink,
+                            [("사각형  R", Tool::Rect), ("원형·타원  O", Tool::Ellipse)],
+                        )?,
+                        _ => None,
+                    };
+                    if let Some(tool) = tool {
+                        self.select(tool)?;
+                    }
                 }
                 WM_LBUTTONDOWN => {
                     if let Some(b) = self.toolbar.hit(p) {

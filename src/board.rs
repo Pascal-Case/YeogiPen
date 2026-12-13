@@ -12,6 +12,7 @@ pub enum Tool {
     Marker,
     Arrow,
     Rect,
+    Ellipse,
     Text,
     Number,
     Move,
@@ -23,6 +24,7 @@ pub enum Shape {
     Path(Rc<Vec<Pt>>),
     Arrow(Pt, Pt),
     Rect(Pt, Pt),
+    Ellipse(Pt, Pt),
     Text { value: Rc<str>, extent: Pt },
     Number(u32),
 }
@@ -65,6 +67,17 @@ impl Element {
             Shape::Arrow(a, b) => {
                 let [c, _, d] = arrow_head(*a, *b, self.size);
                 segment(*a, *b) || segment(c, *b) || segment(d, *b)
+            }
+            Shape::Ellipse(a, b) => {
+                let d = p - (*a + *b) * 0.5;
+                let x = (a.X - b.X).abs() * 0.5;
+                let y = (a.Y - b.Y).abs() * 0.5;
+                // Reject points outside the stroke's bounding box before testing the contour.
+                if d.X.abs() > x + r || d.Y.abs() > y + r {
+                    return false;
+                }
+                let inside = |rx: f32, ry: f32| (d.X / rx).powi(2) + (d.Y / ry).powi(2) <= 1.;
+                inside(x + r, y + r) && (x <= r || y <= r || !inside(x - r, y - r))
             }
             Shape::Rect(a, b) => {
                 let c = Pt::new(a.X, b.Y);
@@ -208,6 +221,7 @@ impl Board {
                     shape: match tool {
                         Tool::Arrow => Shape::Arrow(p, p),
                         Tool::Rect => Shape::Rect(p, p),
+                        Tool::Ellipse => Shape::Ellipse(p, p),
                         _ => Shape::Path(Rc::new(vec![p])),
                     },
                     offset: Pt::default(),
@@ -231,7 +245,7 @@ impl Board {
         let Some(g) = &mut self.drag else { return };
         if let Some(el) = &mut self.preview {
             match &mut el.shape {
-                Shape::Arrow(_, end) | Shape::Rect(_, end) => *end = p,
+                Shape::Arrow(_, end) | Shape::Rect(_, end) | Shape::Ellipse(_, end) => *end = p,
                 Shape::Path(pts) if (p - *pts.last().unwrap()).length_squared() > 0.16 => {
                     Rc::make_mut(pts).push(p);
                 }
@@ -267,7 +281,12 @@ impl Board {
                 }
                 return Some(el);
             }
-            if matches!(g.tool, Tool::Arrow | Tool::Rect) && (p - g.start).length() < 2. {
+            if g.tool == Tool::Ellipse && (p.X == g.start.X || p.Y == g.start.Y) {
+                return None;
+            }
+            if matches!(g.tool, Tool::Arrow | Tool::Rect | Tool::Ellipse)
+                && (p - g.start).length() < 2.
+            {
                 return None;
             }
             self.items.push(el);
@@ -288,6 +307,29 @@ mod tests {
     fn line(b: &mut Board, t: Tool) {
         b.begin(t, p(100., 100.), 0, 4., 1.);
         b.finish(p(200., 200.));
+    }
+    #[test]
+    fn reversed_ellipse_has_a_selectable_outline_and_empty_center() {
+        let mut b = Board::default();
+        let start = p(160., 140.);
+        b.begin(Tool::Ellipse, start, COLORS[1], 4., 1.5);
+        b.update(p(40., 60.));
+        assert!(b.preview.as_ref().unwrap().hit(p(100., 60.), 0.));
+        b.cancel();
+        assert!(!b.can_undo());
+        b.begin(Tool::Ellipse, start, COLORS[1], 4., 1.5);
+        b.finish(p(40., 60.));
+        assert!(!b.items[0].hit(p(100., 100.), 4.));
+        b.begin(Tool::Move, p(40., 100.), 0, 0., 1.);
+        b.finish(p(70., 100.));
+        assert_eq!(b.items[0].offset, p(30., 0.));
+        b.begin(Tool::Eraser, p(190., 100.), 0, 0., 1.);
+        b.finish(p(190., 100.));
+        assert!(b.items.is_empty());
+        b.undo();
+        assert_eq!(b.items[0].color, COLORS[1]);
+        b.redo();
+        assert!(b.items.is_empty());
     }
     #[test]
     fn number_undo_redo_and_reset_belong_to_each_board() {
