@@ -24,6 +24,7 @@ pub struct Session {
     layer: Surface,
     toolbar: Toolbar,
     bar_drag: Option<BarDrag>,
+    selection: Option<capture::Selection>,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
@@ -78,6 +79,7 @@ impl Session {
             layer: Surface::new(monitor.size)?,
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
             bar_drag: None,
+            selection: None,
             monitor,
             board: Board::default(),
             other_boards: HashMap::new(),
@@ -132,6 +134,9 @@ impl Session {
             |g| {
                 for item in self.board.items.iter().chain(&self.board.preview) {
                     g.element(item, 1.)?;
+                }
+                if let Some(selection) = &self.selection {
+                    selection.paint(g, self.monitor.scale)?;
                 }
                 let now = Instant::now();
                 for flash in &self.flashes {
@@ -191,6 +196,9 @@ impl Session {
     }
     fn cancel_drag(&mut self) -> Result<()> {
         self.board.cancel();
+        if self.selection.take().is_some() {
+            show(self.bar, self.normal);
+        }
         self.end_bar_drag(None)?;
         unsafe {
             if GetCapture() == self.ink {
@@ -334,7 +342,64 @@ impl Session {
         }
         self.paint_layer()
     }
-    fn capture(&mut self) -> Result<()> {
+    fn start_selection(&mut self) -> Result<()> {
+        if !self.normal {
+            return Ok(());
+        }
+        self.cancel_drag()?;
+        self.toolbar.hover = None;
+        self.selection = Some(capture::Selection::default());
+        show(self.bar, false);
+        set_input(self.ink, false, IDC_CROSS)?;
+        self.paint_layer()
+    }
+    fn end_selection(&mut self, region: Option<RECT>) -> Result<()> {
+        self.cancel_drag()?;
+        // Restore the original tool and repaint without the selection before compositing.
+        self.select(self.tool)?;
+        if let Some(area) = region {
+            self.capture(Some(area))?;
+        }
+        Ok(())
+    }
+    fn selection_input(&mut self, msg: &MSG, p: Pt) -> Result<bool> {
+        let Some(selection) = self.selection.as_mut() else {
+            return Ok(false);
+        };
+        match msg.message {
+            WM_LBUTTONDOWN => {
+                selection.drag = Some((p, p));
+                unsafe {
+                    SetCapture(self.ink);
+                }
+            }
+            WM_MOUSEMOVE => {
+                if let Some((_, end)) = &mut selection.drag {
+                    *end = p;
+                    self.paint_layer()?;
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some((_, end)) = &mut selection.drag {
+                    *end = p;
+                    let area = selection.bounds(self.monitor.size);
+                    self.end_selection(area)?;
+                }
+            }
+            WM_KEYDOWN => {
+                if msg.wParam.0 as u16 == VK_ESCAPE.0 {
+                    self.end_selection(None)?;
+                }
+            }
+            WM_RBUTTONDOWN => self.end_selection(None)?,
+            CAPTURE_LOST if selection.drag.is_some() && unsafe { GetCapture() } != self.ink => {
+                self.end_selection(None)?
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    fn capture(&mut self, region: Option<RECT>) -> Result<()> {
         self.toolbar.hover = None;
         show(self.bar, false);
         show(self.ink, false);
@@ -342,6 +407,11 @@ impl Session {
         show(self.ink, true);
         let outcome = (|| {
             let picture = picture?;
+            let picture = if let Some(area) = region {
+                picture.crop(area)
+            } else {
+                picture
+            };
             if let Some(path) = capture::choose_path(self.ink)? {
                 picture
                     .save(&path)
@@ -352,7 +422,7 @@ impl Session {
         if let Err(e) = outcome {
             alert(&format!("화면 캡처를 완료하지 못했습니다.\n{e}"));
         }
-        show(self.bar, true);
+        show(self.bar, self.normal);
         if self.tool == Tool::Cursor {
             self.return_to_desktop()?;
         } else {
@@ -399,7 +469,7 @@ impl Session {
             }
             Capture => {
                 self.paint_layer()?;
-                return self.capture();
+                return self.capture(None);
             }
             Quit => {
                 unsafe { PostQuitMessage(0) };
@@ -436,6 +506,7 @@ impl Session {
                 b'Z' if key_down(VK_SHIFT) => Redo,
                 b'Z' => Undo,
                 b'Y' => Redo,
+                b'S' if key_down(VK_SHIFT) => return self.start_selection(),
                 b'S' => Capture,
                 _ => return Ok(()),
             }
@@ -561,6 +632,9 @@ impl Session {
                 _ => return Ok(false),
             }
         } else if hwnd == self.ink {
+            if self.selection.is_some() && self.selection_input(msg, p)? {
+                return Ok(true);
+            }
             match kind {
                 WM_LBUTTONDOWN => self.begin(p)?,
                 WM_MOUSEMOVE if self.board.dragging() => {
@@ -659,6 +733,30 @@ mod tests {
             assert!(s.flashes.is_empty() && !s.finished && !s.board.can_undo());
             assert_eq!(s.tool, Tool::Quick);
         }
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn escape_cancels_region_and_preserves_history_and_tool() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestRegionInk"), None)?;
+        let bar = window(w!("YeogiPen.TestRegionBar"), Some(ink))?;
+        let display = monitor(-32000, -32000, 800, 600, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Marker, display)?;
+        let p = Pt::new(40., 50.);
+        s.board.add_text(p, "예시", 24., COLORS[0], p);
+        s.start_selection()?;
+        let msg = MSG {
+            hwnd: ink,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_ESCAPE.0 as usize),
+            ..Default::default()
+        };
+        assert!(s.process(&msg)?);
+        assert!(s.selection.is_none() && !s.finished && s.board.can_undo());
+        assert_eq!(s.board.items.len(), 1);
+        assert_eq!(s.tool, Tool::Marker);
+        drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
     }
