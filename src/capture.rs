@@ -8,19 +8,20 @@ use std::{
     io::{self, BufWriter, Write},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
         System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            SystemInformation::GetLocalTime,
         },
-        UI::Controls::Dialogs::*,
+        UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
     },
-    core::{Error, PWSTR, Result, w},
+    core::{Error, HSTRING, PWSTR, Result, w},
 };
 
 pub struct Picture {
@@ -261,51 +262,186 @@ impl Picture {
     }
 }
 
-pub fn choose_path(owner: HWND) -> Result<Option<PathBuf>> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut name = vec![0u16; 32768];
-    for (slot, c) in name
-        .iter_mut()
-        .zip(format!("여기펜-{stamp}.png").encode_utf16())
-    {
-        *slot = c;
-    }
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
-        lpstrFilter: w!("PNG 이미지 (*.png)\0*.png\0"),
-        lpstrFile: PWSTR(name.as_mut_ptr()),
-        nMaxFile: name.len() as u32,
-        lpstrDefExt: w!("png"),
-        lpstrTitle: w!("화면과 필기 저장"),
-        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
-        ..Default::default()
-    };
+fn take_path(ptr: PWSTR) -> PathBuf {
     unsafe {
-        if !GetSaveFileNameW(&mut dialog).as_bool() {
-            if CommDlgExtendedError().0 == 0 {
-                return Ok(None);
-            }
-            return Err(Error::new(E_FAIL, "저장 창을 열 수 없습니다."));
+        let path = OsString::from_wide(ptr.as_wide());
+        CoTaskMemFree(Some(ptr.0.cast()));
+        path.into()
+    }
+}
+fn known(id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)
+            .ok()
+            .map(take_path)
+    }
+}
+
+pub struct Storage {
+    pub folder: PathBuf,
+    pub recent: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+impl Storage {
+    pub fn load() -> Self {
+        let config = known(&FOLDERID_LocalAppData).map(|p| p.join("YeogiPen").join("capture.txt"));
+        Self::read(config)
+    }
+    fn read(config: Option<PathBuf>) -> Self {
+        let saved = config
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let mut lines = saved.lines();
+        let folder = lines
+            .next()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| {
+                known(&FOLDERID_Pictures)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+                            .join("Pictures")
+                    })
+                    .join("여기펜")
+            });
+        let recent = lines.next().map(PathBuf::from).filter(|p| p.is_absolute());
+        Self {
+            folder,
+            recent,
+            config,
         }
     }
-    let end = name.iter().position(|v| *v == 0).unwrap_or(name.len());
-    let path = PathBuf::from(OsString::from_wide(&name[..end]));
-    if !path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    {
-        return Err(Error::new(E_INVALIDARG, "파일 이름을 .png로 끝내 주세요."));
+    pub fn remember(&mut self, path: PathBuf, saved: bool) -> io::Result<()> {
+        if saved {
+            if let Some(parent) = path.parent() {
+                self.folder = parent.to_owned();
+            }
+            self.recent = Some(path);
+        } else {
+            self.folder = path;
+        }
+        if let Some(file) = &self.config {
+            fs::create_dir_all(file.parent().unwrap())?;
+            let recent = self.recent.as_deref().unwrap_or(Path::new(""));
+            fs::write(
+                file,
+                format!("{}\n{}", self.folder.display(), recent.display()),
+            )?;
+        }
+        Ok(())
     }
-    Ok(Some(path))
+    pub fn pick_folder(&mut self, owner: HWND) -> Result<()> {
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(
+                dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT,
+            )?;
+            dialog.SetTitle(w!("여기펜 캡처 저장 위치"))?;
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                &HSTRING::from(self.folder.as_os_str()),
+                None,
+            ) {
+                dialog.SetFolder(&item)?;
+            }
+            if let Err(err) = dialog.Show(Some(owner)) {
+                if err.code() == ERROR_CANCELLED.to_hresult() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            let path = take_path(dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?);
+            self.remember(path, false)
+                .map_err(|e| Error::new(E_FAIL, e.to_string()))
+        }
+    }
+    pub fn open(&self, reveal: bool) -> Result<()> {
+        let path = if reveal {
+            self.recent
+                .as_ref()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    Error::new(E_FAIL, "최근 저장한 파일이 이동되었거나 삭제되었습니다.")
+                })?
+        } else {
+            self.prepare()?;
+            &self.folder
+        };
+        unsafe {
+            let name = HSTRING::from(path.as_os_str());
+            if reveal {
+                let pidl = ILCreateFromPathW(&name);
+                if pidl.is_null() {
+                    return Err(Error::new(E_FAIL, "파일 위치를 찾지 못했습니다."));
+                }
+                let result = SHOpenFolderAndSelectItems(pidl, None, 0);
+                CoTaskMemFree(Some(pidl.cast()));
+                result
+            } else {
+                let status = ShellExecuteW(None, w!("open"), &name, None, None, SW_SHOWNORMAL);
+                if status.0 as isize <= 32 {
+                    return Err(Error::new(E_FAIL, "저장 폴더를 열 수 없습니다."));
+                }
+                Ok(())
+            }
+        }
+    }
+    fn prepare(&self) -> Result<()> {
+        fs::create_dir_all(&self.folder)
+            .map_err(|e| Error::new(E_FAIL, format!("저장 위치를 변경해 주세요.\n{e}")))
+    }
+    pub fn choose_path(&self, owner: HWND) -> Result<Option<PathBuf>> {
+        self.prepare()?;
+        let folder = HSTRING::from(self.folder.as_os_str());
+        let t = unsafe { GetLocalTime() };
+        let stamp = format!(
+            "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
+        let mut name = vec![0u16; 32768];
+        for (slot, c) in name
+            .iter_mut()
+            .zip(format!("여기펜_{stamp}.png").encode_utf16())
+        {
+            *slot = c;
+        }
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: owner,
+            lpstrFilter: w!("PNG 이미지 (*.png)\0*.png\0"),
+            lpstrInitialDir: windows::core::PCWSTR(folder.as_ptr()),
+            lpstrFile: PWSTR(name.as_mut_ptr()),
+            nMaxFile: name.len() as u32,
+            lpstrDefExt: w!("png"),
+            lpstrTitle: w!("화면과 필기 저장"),
+            Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+            ..Default::default()
+        };
+        unsafe {
+            if !GetSaveFileNameW(&mut dialog).as_bool() {
+                if CommDlgExtendedError().0 == 0 {
+                    return Ok(None);
+                }
+                return Err(Error::new(E_FAIL, "저장 창을 열 수 없습니다."));
+            }
+        }
+        let end = name.iter().position(|v| *v == 0).unwrap_or(name.len());
+        let path = PathBuf::from(OsString::from_wide(&name[..end]));
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            return Err(Error::new(E_INVALIDARG, "파일 이름을 .png로 끝내 주세요."));
+        }
+        Ok(Some(path))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     #[test]
     fn clipboard_dib_has_padded_bottom_up_bgr_rows() {
         let image = Picture {
@@ -390,6 +526,35 @@ mod tests {
         assert!(selection.bounds(size).is_none());
     }
 
+    #[test]
+    fn changing_folders_preserves_the_previous_saved_file() -> io::Result<()> {
+        let temp = std::env::temp_dir();
+        let file = temp.join(format!(
+            "yeogipen-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let png = temp.join("여기펜").join("화면 1.png");
+        let mut storage = Storage {
+            config: Some(file.clone()),
+            folder: temp.clone(),
+            recent: None,
+        };
+        storage.remember(png.clone(), true)?;
+        assert_eq!(
+            Storage::read(Some(file.clone())).folder,
+            png.parent().unwrap()
+        );
+        storage.remember(temp.clone(), false)?;
+        let restored = Storage::read(Some(file.clone()));
+        fs::remove_file(file)?;
+        assert_eq!(restored.folder, temp);
+        assert_eq!(restored.recent, Some(png));
+        Ok(())
+    }
     #[test]
     fn save_png_to_unicode_path_and_replace_only_on_success() {
         let path = std::env::temp_dir().join(format!(

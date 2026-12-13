@@ -3,7 +3,7 @@ use crate::{
     capture::{self, Destination, Picture},
     native::*,
     render::{Surface, Zoom},
-    toolbar::{Button, Toolbar},
+    toolbar::{Button, Mode, Page, Popup, Side, Toolbar, View},
 };
 use std::{
     collections::HashMap,
@@ -23,6 +23,12 @@ pub struct Session {
     monitor: Monitor,
     layer: Surface,
     toolbar: Toolbar,
+    popup: Option<Popup>,
+    placements: HashMap<(i32, i32), (Side, POINT)>,
+    storage: capture::Storage,
+    resume: Tool,
+    fixed: bool,
+    snap: bool,
     bar_drag: Option<BarDrag>,
     selection: Option<capture::Selection>,
     zoom: Option<ZoomSession>,
@@ -57,6 +63,8 @@ const FRAME_TIME: Duration = Duration::from_millis(16);
 struct ZoomSession {
     view: Zoom,
     original: Board,
+    fixed: bool,
+    snap: bool,
     tool: Tool,
     color: usize,
     heavy: bool,
@@ -148,6 +156,16 @@ impl Session {
             bar,
             layer: Surface::new(monitor.size)?,
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
+            popup: None,
+            placements: HashMap::new(),
+            storage: capture::Storage::load(),
+            resume: if tool == Tool::Cursor {
+                Tool::Pen
+            } else {
+                tool
+            },
+            fixed: false,
+            snap: false,
             bar_drag: None,
             selection: None,
             zoom: None,
@@ -182,6 +200,7 @@ impl Session {
         if self.hidden {
             return self.select(self.tool);
         }
+        self.close_popup()?;
         self.stop_space();
         self.commit_text()?;
         self.cancel_drag()?;
@@ -202,8 +221,18 @@ impl Session {
         }
         self.leave_zoom();
         let mut toolbar = Toolbar::new(target.work, target.scale)?;
+        let old = self.monitor.origin;
+        let to = target.origin;
+        self.placements
+            .insert((old.x, old.y), (self.toolbar.side, self.toolbar.position()));
+        let placement = self.placements.get(&(to.x, to.y)).copied();
+        let side = placement.map_or(self.toolbar.side, |p| p.0);
+        toolbar.set_layout(target.work, target.scale, side, self.tool == Tool::Cursor)?;
         if self.toolbar.collapsed() {
             toolbar.toggle(target.work)?;
+        }
+        if let Some((_, p)) = placement {
+            toolbar.restore(p, target.work);
         }
         if self.monitor.size != target.size {
             self.layer = Surface::new(target.size)?;
@@ -227,6 +256,8 @@ impl Session {
         self.zoom = Some(ZoomSession {
             view,
             original: std::mem::take(&mut self.board),
+            fixed: self.fixed,
+            snap: self.snap,
             tool: self.tool,
             color: self.color,
             heavy: self.heavy,
@@ -237,6 +268,9 @@ impl Session {
             self.clear_flashes();
             self.board = zoom.original;
             self.tool = zoom.tool;
+            self.resume = zoom.tool;
+            self.fixed = zoom.fixed;
+            self.snap = zoom.snap;
             self.color = zoom.color;
             self.heavy = zoom.heavy;
         }
@@ -251,7 +285,10 @@ impl Session {
         self.layer.paint(
             self.ink,
             self.monitor.origin,
-            self.tool != Tool::Cursor,
+            self.tool != Tool::Cursor
+                || self.selection.is_some()
+                || self.help_open
+                || self.popup.is_some(),
             |g| {
                 if let Some(zoom) = &self.zoom {
                     zoom.view.paint(g);
@@ -303,10 +340,70 @@ impl Session {
             },
         )
     }
+    fn mode(&self) -> Mode {
+        Mode {
+            fixed: self.fixed,
+            snap: self.snap,
+            spot: self.spotlight.is_some(),
+            zoom: self.zoom.is_some(),
+            rectangular: self.spotlight.as_ref().is_some_and(|s| s.rectangular),
+        }
+    }
+    fn view(&self) -> View<'_> {
+        View {
+            mode: self.mode(),
+            tool: self.tool,
+            side: self.toolbar.side,
+            color: self.color,
+            heavy: self.heavy,
+            storage: &self.storage,
+            board: &self.board,
+        }
+    }
+    fn open_popup(&mut self, page: Page) -> Result<()> {
+        self.toolbar.hover = None;
+        self.paint_bar()?;
+        self.popup = Some(Popup::new(
+            self.bar,
+            page,
+            &self.toolbar,
+            self.monitor,
+            &self.view(),
+        )?);
+        if self.tool == Tool::Cursor {
+            set_input(self.ink, false, IDC_ARROW)?;
+            self.focus_ink();
+            self.paint_layer()?;
+        }
+        Ok(())
+    }
+    fn close_popup(&mut self) -> Result<()> {
+        if self.popup.take().is_some() && self.tool == Tool::Cursor {
+            set_input(self.ink, true, IDC_ARROW)?;
+            self.paint_layer()?;
+            self.return_to_desktop()?;
+        }
+        Ok(())
+    }
+    pub fn toggle_pause(&mut self) -> Result<()> {
+        self.normal = true;
+        let next = if self.tool == Tool::Cursor || self.hidden {
+            self.resume
+        } else {
+            Tool::Cursor
+        };
+        self.select(next)
+    }
     fn paint_bar(&self) -> Result<()> {
         if self.normal {
-            self.toolbar
-                .paint(self.bar, self.tool, self.color, self.heavy, &self.board)?;
+            self.toolbar.paint(
+                self.bar,
+                self.tool,
+                self.color,
+                self.heavy,
+                &self.board,
+                self.mode(),
+            )?;
         }
         Ok(())
     }
@@ -407,6 +504,8 @@ impl Session {
     }
     pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
         self.stop_space();
+        self.popup = None;
+        self.toolbar.hover = None;
         self.hidden = false;
         self.commit_text()?;
         self.cancel_drag()?;
@@ -416,6 +515,14 @@ impl Session {
         self.switch_monitor(monitor)?;
         self.help_open = false;
         let pass = tool == Tool::Cursor;
+        if !pass {
+            if self.resume != tool {
+                self.fixed = false;
+            }
+            self.resume = tool;
+        }
+        self.toolbar
+            .set_layout(monitor.work, monitor.scale, self.toolbar.side, pass)?;
         self.tool = tool;
         if pass && !self.normal && self.flashes.is_empty() {
             self.finished = true;
@@ -451,6 +558,11 @@ impl Session {
         };
         pair[self.heavy as usize] * self.monitor.scale
     }
+    fn constrained(&self, shift: bool) -> bool {
+        shift
+            || (self.fixed && matches!(self.tool, Tool::Rect | Tool::Ellipse))
+            || (self.snap && matches!(self.tool, Tool::Arrow | Tool::Line | Tool::Marker))
+    }
     fn begin(&mut self, point: Pt) -> Result<()> {
         if self.tool == Tool::Laser {
             return Ok(());
@@ -484,7 +596,7 @@ impl Session {
                 return self.paint_bar();
             }
             if self.board.dragging() {
-                self.board.constrain(key_down(VK_SHIFT));
+                self.board.constrain(self.constrained(key_down(VK_SHIFT)));
                 unsafe {
                     SetCapture(self.ink);
                 }
@@ -533,7 +645,8 @@ impl Session {
                 rectangular: false,
             });
         }
-        self.paint_layer()
+        self.paint_layer()?;
+        self.paint_bar()
     }
     fn spotlight_input(&mut self, msg: &MSG, p: Pt) -> Result<bool> {
         let Some(spot) = self.spotlight.as_mut() else {
@@ -622,6 +735,7 @@ impl Session {
             drag: None,
         });
         show(self.bar, false);
+        self.focus_ink();
         set_input(self.ink, false, IDC_CROSS)?;
         self.paint_layer()
     }
@@ -685,6 +799,7 @@ impl Session {
             show(self.ink, true);
             result
         };
+        let mut saved = false;
         let outcome = (|| {
             let picture = picture?;
             let picture = if let Some(area) = region {
@@ -699,10 +814,16 @@ impl Session {
                 picture.copy_to_clipboard(self.ink)?;
                 self.copied = unsafe { SetTimer(Some(self.ink), COPY_NOTICE, 1300, None) } != 0;
                 self.paint_layer()?;
-            } else if let Some(path) = capture::choose_path(self.ink)? {
+            } else if let Some(path) = self.storage.choose_path(self.ink)? {
                 picture
                     .save(&path)
                     .map_err(|e| Error::new(E_FAIL, format!("PNG를 저장할 수 없습니다.\n{e}")))?;
+                saved = true;
+                if let Err(e) = self.storage.remember(path, true) {
+                    alert(&format!(
+                        "PNG는 저장했지만 위치를 기억하지 못했습니다.\n{e}"
+                    ));
+                }
             }
             Ok::<(), Error>(())
         })();
@@ -723,14 +844,114 @@ impl Session {
         } else {
             activate(self.ink)
         }
-        self.paint_bar()
+        self.paint_bar()?;
+        if saved && self.normal {
+            self.open_popup(Page::Saved)?;
+        }
+        Ok(())
     }
     fn action(&mut self, btn: Button, point: Pt) -> Result<()> {
         use Button::*;
         self.commit_text()?;
+        if let Menu(page) = btn {
+            if self.popup.as_ref().is_some_and(|p| p.page == page) {
+                return self.close_popup();
+            }
+            return self.open_popup(page);
+        }
+        self.close_popup()?;
+        match btn {
+            Close => return Ok(()),
+            Help => return self.toggle_help(),
+            Spotlight | LeaveSpot | SpotShape | SpotSize(_) => {
+                if self.tool == Tool::Cursor {
+                    self.select(self.resume)?;
+                }
+                if btn == Spotlight || btn == LeaveSpot || self.spotlight.is_none() {
+                    self.toggle_spotlight()?;
+                }
+                if let Some(spot) = &mut self.spotlight {
+                    if btn == SpotShape {
+                        spot.rectangular = !spot.rectangular
+                    }
+                    if let SpotSize(step) = btn {
+                        spot.radius = (spot.radius + 16. * step as f32).clamp(32., 480.);
+                    }
+                }
+                self.paint_layer()?;
+                if matches!(btn, SpotShape | SpotSize(_)) {
+                    self.open_popup(Page::Light)?;
+                }
+                return Ok(());
+            }
+            Magnify if self.zoom.is_some() => return self.open_popup(Page::Zoom),
+            ZoomBy(step) => {
+                if let Some(z) = &mut self.zoom {
+                    let size = self.monitor.size;
+                    z.view.wheel(
+                        step as f32,
+                        Pt::new(size.cx as f32 / 2., size.cy as f32 / 2.),
+                    );
+                    self.paint_layer()?;
+                    self.open_popup(Page::Zoom)?;
+                }
+                return Ok(());
+            }
+            LeaveZoom => {
+                self.leave_zoom();
+                return self.select(self.tool);
+            }
+            _ => (),
+        }
         self.cancel_drag()?;
         match btn {
-            ToolBtn(tool) => return self.select(tool),
+            Menu(_) | Close | Help | Spotlight | LeaveSpot | SpotShape | SpotSize(_)
+            | ZoomBy(_) | LeaveZoom => unreachable!(),
+            ToolBtn(tool) | Fixed(tool) => {
+                if tool != Tool::Cursor {
+                    self.fixed = matches!(btn, Fixed(_));
+                    self.resume = tool;
+                }
+                return self.select(tool);
+            }
+            Resume => return self.select(self.resume),
+            ResetNumber => {
+                self.board.reset_numbering();
+                return self.select(Tool::Number);
+            }
+            Snap => self.snap = !self.snap,
+            Position(side) => {
+                self.toolbar.set_layout(
+                    self.monitor.work,
+                    self.monitor.scale,
+                    side,
+                    self.tool == Tool::Cursor,
+                )?;
+            }
+            Hide => return self.toggle_visibility(),
+            End => {
+                self.finished = true;
+                return Ok(());
+            }
+            Folder | Reveal => {
+                if let Err(err) = self.storage.open(btn == Reveal) {
+                    alert(&format!("폴더를 열지 못했습니다.\n{err}"))
+                }
+            }
+            PickFolder => {
+                if let Err(err) = self.storage.pick_folder(self.ink) {
+                    alert(&format!("저장 위치를 변경하지 못했습니다.\n{err}"))
+                }
+                return self.open_popup(Page::Camera);
+            }
+            Magnify => {
+                if self.tool == Tool::Cursor {
+                    self.select(self.resume)?;
+                }
+                return self.start_selection(Destination::Zoom);
+            }
+            SaveArea => return self.start_selection(Destination::Png),
+            CopyArea => return self.start_selection(Destination::Clipboard),
             Collapse => {
                 self.toolbar.toggle(self.monitor.work)?;
                 return self.paint_bar();
@@ -762,10 +983,17 @@ impl Session {
                 self.board.clear();
                 self.clear_flashes();
             }
-            Capture => {
+            Capture | Copy => {
                 self.copied = false;
                 self.paint_layer()?;
-                return self.capture(None, Destination::Png);
+                return self.capture(
+                    None,
+                    if btn == Capture {
+                        Destination::Png
+                    } else {
+                        Destination::Clipboard
+                    },
+                );
             }
             Quit => {
                 unsafe { PostQuitMessage(0) };
@@ -824,7 +1052,7 @@ impl Session {
             } else if self.zoom.is_some() {
                 self.leave_zoom();
                 self.select(self.tool)?;
-            } else if self.tool == Tool::Quick && self.normal {
+            } else if self.normal {
                 self.select(Tool::Cursor)?;
             } else {
                 self.finished = true;
@@ -845,8 +1073,9 @@ impl Session {
                 b'Z' if key_down(VK_SHIFT) => Redo,
                 b'Z' => Undo,
                 b'Y' => Redo,
-                b'S' if key_down(VK_SHIFT) => return self.start_selection(Destination::Png),
-                b'C' if key_down(VK_SHIFT) => return self.start_selection(Destination::Clipboard),
+                b'S' if key_down(VK_SHIFT) => SaveArea,
+                b'C' if key_down(VK_SHIFT) => CopyArea,
+                b'C' => Copy,
                 b'S' => Capture,
                 _ => return Ok(()),
             }
@@ -854,7 +1083,8 @@ impl Session {
             match key as u8 {
                 b'\t' if self.normal => Collapse,
                 b'V' => ToolBtn(Tool::Cursor),
-                b'S' if self.normal => return self.toggle_spotlight(),
+                b'S' if self.normal => Spotlight,
+                b'Q' => ToolBtn(Tool::Quick),
                 b'L' => ToolBtn(Tool::Laser),
                 b'P' => ToolBtn(Tool::Pen),
                 b'Z' if self.normal && self.zoom.is_none() => {
@@ -863,17 +1093,16 @@ impl Session {
                 b'H' => ToolBtn(Tool::Marker),
                 b'A' => ToolBtn(Tool::Arrow),
                 b'D' => ToolBtn(Tool::Line),
+                b'R' if key_down(VK_SHIFT) => Fixed(Tool::Rect),
+                b'O' if key_down(VK_SHIFT) => Fixed(Tool::Ellipse),
                 b'R' => ToolBtn(Tool::Rect),
                 b'O' => ToolBtn(Tool::Ellipse),
                 b'E' => ToolBtn(Tool::Eraser),
                 b'M' => ToolBtn(Tool::Move),
-                b'N' if key_down(VK_SHIFT) => {
-                    self.board.reset_numbering();
-                    return self.select(Tool::Number);
-                }
+                b'N' if key_down(VK_SHIFT) => ResetNumber,
                 b'N' => ToolBtn(Tool::Number),
                 b'T' => ToolBtn(Tool::Text),
-                b'1'..=b'3' => Color(key as usize - b'1' as usize),
+                b'1'..=b'5' => Color(key as usize - b'1' as usize),
                 b'B' => Size,
                 _ => return Ok(()),
             }
@@ -919,7 +1148,6 @@ impl Session {
     }
     fn toggle_help(&mut self) -> Result<()> {
         if !self.normal
-            || self.tool == Tool::Cursor
             || self.board.dragging()
             || self.bar_drag.is_some()
             || self.selection.is_some()
@@ -927,7 +1155,16 @@ impl Session {
         {
             return Ok(());
         }
+        self.close_popup()?;
         self.help_open = !self.help_open;
+        if self.tool == Tool::Cursor {
+            set_input(self.ink, !self.help_open, IDC_ARROW)?;
+            if self.help_open {
+                self.focus_ink();
+            } else {
+                self.return_to_desktop()?;
+            }
+        }
         self.toolbar.hover = None;
         show(self.bar, !self.help_open);
         self.paint_layer()?;
@@ -1011,9 +1248,15 @@ impl Session {
             return Ok(false);
         }
         if self.help_open && (hwnd == self.ink || hwnd == self.bar) {
-            if kind == WM_KEYDOWN
+            if (kind == WM_KEYDOWN
                 && (key == VK_F1.0 || key == VK_ESCAPE.0)
-                && msg.lParam.0 & (1 << 30) == 0
+                && msg.lParam.0 & (1 << 30) == 0)
+                || (kind == WM_LBUTTONDOWN
+                    && crate::help::close_hit(
+                        position(msg.lParam),
+                        self.monitor.size,
+                        self.monitor.scale,
+                    ))
             {
                 self.toggle_help()?;
                 return Ok(true);
@@ -1022,6 +1265,53 @@ impl Session {
                 || matches!(kind, WM_KEYDOWN | WM_KEYUP | WM_CHAR)
             {
                 return Ok(true);
+            }
+        }
+        if let Some(panel) = &mut self.popup {
+            if hwnd == panel.hwnd {
+                let hit = panel.hit(position(msg.lParam));
+                match kind {
+                    WM_LBUTTONDOWN => {
+                        if let Some(b) = hit {
+                            self.action(b, Pt::default())?;
+                        }
+                    }
+                    WM_MOUSEMOVE if panel.hover != hit => {
+                        panel.hover = hit;
+                        self.popup.as_ref().unwrap().paint(&self.view())?;
+                    }
+                    _ => return Ok(false),
+                }
+                return Ok(true);
+            }
+            if hwnd == self.ink {
+                match kind {
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                        self.close_popup()?;
+                        return Ok(true);
+                    }
+                    WM_KEYDOWN => {
+                        if msg.lParam.0 & (1 << 30) != 0 {
+                            return Ok(true);
+                        }
+                        if key == VK_ESCAPE.0 {
+                            self.close_popup()?;
+                            return Ok(true);
+                        }
+                        if self.tool == Tool::Cursor {
+                            if panel.page == Page::Camera
+                                && key_down(VK_CONTROL)
+                                && matches!(key, 67 | 83)
+                            {
+                                self.key(key)?;
+                            }
+                            return Ok(true);
+                        }
+                        self.close_popup()?;
+                    }
+                    WM_MOUSEMOVE | WM_MOUSEWHEEL => return Ok(true),
+                    _ => (),
+                }
             }
         }
         if hwnd == self.ink && kind == WM_KEYDOWN && key == VK_F1.0 {
@@ -1033,28 +1323,13 @@ impl Session {
         let p = position(msg.lParam);
         if hwnd == self.bar {
             match kind {
-                WM_RBUTTONDOWN => {
-                    let tool = match self.toolbar.hit(p) {
-                        Some(Button::ToolBtn(Tool::Quick)) => Some(Tool::Laser),
-                        Some(Button::ToolBtn(Tool::Arrow)) => shape_menu(
-                            self.ink,
-                            [("화살표  A", Tool::Arrow), ("직선  D", Tool::Line)],
-                        )?,
-                        Some(Button::ToolBtn(Tool::Rect)) => shape_menu(
-                            self.ink,
-                            [("사각형  R", Tool::Rect), ("원형·타원  O", Tool::Ellipse)],
-                        )?,
-                        _ => None,
-                    };
-                    if let Some(tool) = tool {
-                        self.select(tool)?;
-                    }
-                }
-                WM_LBUTTONDOWN => {
-                    if let Some(b) = self.toolbar.hit(p) {
-                        if b == Button::ToolBtn(Tool::Text) && key_down(VK_SHIFT) {
-                            self.select(Tool::Number)?;
-                            return Ok(true);
+                WM_RBUTTONDOWN | WM_LBUTTONDOWN => {
+                    if let Some(mut b) = self.toolbar.hit(p) {
+                        if b == Button::Menu(Page::Words) && key_down(VK_SHIFT) {
+                            b = Button::ToolBtn(Tool::Number);
+                        }
+                        if b == Button::Menu(Page::Highlight) && kind == WM_RBUTTONDOWN {
+                            b = Button::ToolBtn(Tool::Laser);
                         }
                         self.action(b, p)?;
                     }
@@ -1110,7 +1385,7 @@ impl Session {
                     self.paint_layer()?;
                 }
                 WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT.0 && self.board.dragging() => {
-                    self.board.constrain(kind == WM_KEYDOWN);
+                    self.board.constrain(self.constrained(kind == WM_KEYDOWN));
                     self.paint_layer()?;
                 }
                 WM_KEYDOWN if self.tool != Tool::Cursor || self.bar_drag.is_some() => {
@@ -1141,6 +1416,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.popup = None;
         self.stop_space();
         self.editor = None;
         let _ = self.cancel_drag();
@@ -1242,6 +1518,75 @@ mod tests {
             },
             scale,
         }
+    }
+
+    #[test]
+    fn pause_and_clickable_help_preserve_the_last_shape_and_ink() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestPauseInk"), None)?;
+        let bar = window(w!("YeogiPen.TestPauseBar"), Some(ink))?;
+        let display = monitor(-2100, 0, 1200, 800, 1.);
+        let mut s = Session::new(ink, bar, Tool::Pen, display)?;
+        let p = Pt::new(100., 100.);
+        s.action(Button::Fixed(Tool::Ellipse), p)?;
+        s.begin(p)?;
+        s.release(Pt::new(180., 130.))?;
+        let crate::board::Shape::Ellipse(a, b) = s.board.items[0].shape else {
+            panic!()
+        };
+        assert_eq!((b.X - a.X).abs(), (b.Y - a.Y).abs());
+        s.key(VK_ESCAPE.0)?;
+        assert!(s.tool == Tool::Cursor && !s.finished && s.board.can_undo());
+        s.action(Button::Help, p)?;
+        assert!(s.help_open);
+        s.process(&MSG {
+            hwnd: ink,
+            message: WM_LBUTTONDOWN,
+            lParam: LPARAM((136 << 16) | 953),
+            ..Default::default()
+        })?;
+        assert!(!s.help_open && s.tool == Tool::Cursor);
+        s.toggle_pause()?;
+        assert!(s.fixed && s.tool == Tool::Ellipse);
+        s.action(Button::ToolBtn(Tool::Ellipse), p)?;
+        assert!(!s.fixed);
+        s.key(b'Q' as u16)?;
+        assert_eq!(s.tool, Tool::Quick);
+        s.key(b'4' as u16)?;
+        assert_eq!(COLORS[s.color], 0);
+        s.key(b'5' as u16)?;
+        assert_eq!(COLORS[s.color], 0xffffff);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn camera_opens_without_saving_and_can_cancel_region_from_pause() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestCameraInk"), None)?;
+        let bar = window(w!("YeogiPen.TestCameraBar"), Some(ink))?;
+        let a = monitor(-1900, 0, 1200, 800, 1.);
+        let b = monitor(-700, 0, 700, 900, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Marker, a)?;
+        let p = Pt::default();
+        s.action(Button::Position(Side::Right), p)?;
+        s.switch_monitor(b)?;
+        s.action(Button::Position(Side::Left), p)?;
+        s.switch_monitor(a)?;
+        assert_eq!(s.toolbar.side, Side::Right);
+        s.toggle_pause()?;
+        let recent = s.storage.recent.clone();
+        s.action(Button::Menu(Page::Camera), p)?;
+        assert!(s.popup.as_ref().is_some_and(|m| m.page == Page::Camera));
+        assert!(s.selection.is_none() && s.storage.recent == recent);
+        s.action(Button::CopyArea, p)?;
+        assert!(s.popup.is_none() && s.selection.is_some());
+        s.end_selection(None)?;
+        assert_eq!(s.tool, Tool::Cursor);
+        s.action(Button::Resume, p)?;
+        assert_eq!(s.tool, Tool::Marker);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
     }
 
     #[test]
