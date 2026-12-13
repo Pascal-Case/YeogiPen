@@ -2,6 +2,7 @@
 
 mod board;
 mod capture;
+mod help;
 mod native;
 mod render;
 mod session;

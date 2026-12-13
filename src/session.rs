@@ -26,6 +26,7 @@ pub struct Session {
     bar_drag: Option<BarDrag>,
     selection: Option<capture::Selection>,
     copied: bool,
+    help_open: bool,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
@@ -132,6 +133,7 @@ impl Session {
             bar_drag: None,
             selection: None,
             copied: false,
+            help_open: false,
             monitor,
             board: Board::default(),
             other_boards: HashMap::new(),
@@ -162,6 +164,7 @@ impl Session {
         self.commit_text()?;
         self.cancel_drag()?;
         self.toolbar.hover = None;
+        self.help_open = false;
         self.hidden = true;
         let foreground = unsafe { GetForegroundWindow() };
         show(self.bar, false);
@@ -207,6 +210,9 @@ impl Session {
                 }
                 if let Some(selection) = &self.selection {
                     selection.paint(g, self.monitor.scale)?;
+                }
+                if self.help_open {
+                    return crate::help::paint(g, self.monitor.scale);
                 }
                 if self.copied {
                     let s = self.monitor.scale;
@@ -328,6 +334,7 @@ impl Session {
         self.commit_text()?;
         self.cancel_drag()?;
         self.switch_monitor(monitor)?;
+        self.help_open = false;
         let pass = tool == Tool::Cursor;
         self.tool = tool;
         if pass && !self.normal && self.flashes.is_empty() {
@@ -713,6 +720,22 @@ impl Session {
         }
         Ok(())
     }
+    fn toggle_help(&mut self) -> Result<()> {
+        if !self.normal
+            || self.tool == Tool::Cursor
+            || self.board.dragging()
+            || self.bar_drag.is_some()
+            || self.selection.is_some()
+            || self.editor.is_some()
+        {
+            return Ok(());
+        }
+        self.help_open = !self.help_open;
+        self.toolbar.hover = None;
+        show(self.bar, !self.help_open);
+        self.paint_layer()?;
+        self.paint_bar()
+    }
     fn bar_motion(&mut self, point: Pt, screen: POINT) -> Result<()> {
         if let Some(drag) = &mut self.bar_drag {
             if !drag.moving && !self.toolbar.past_drag_threshold(screen, drag.offset) {
@@ -771,6 +794,26 @@ impl Session {
                 return Ok(true);
             }
             return Ok(false);
+        }
+        if self.help_open && (hwnd == self.ink || hwnd == self.bar) {
+            if kind == WM_KEYDOWN
+                && (key == VK_F1.0 || key == VK_ESCAPE.0)
+                && msg.lParam.0 & (1 << 30) == 0
+            {
+                self.toggle_help()?;
+                return Ok(true);
+            }
+            if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&kind)
+                || matches!(kind, WM_KEYDOWN | WM_KEYUP | WM_CHAR)
+            {
+                return Ok(true);
+            }
+        }
+        if hwnd == self.ink && kind == WM_KEYDOWN && key == VK_F1.0 {
+            if msg.lParam.0 & (1 << 30) == 0 {
+                self.toggle_help()?;
+            }
+            return Ok(true);
         }
         let p = position(msg.lParam);
         if hwnd == self.bar {
@@ -1060,6 +1103,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn help_is_modal_and_restores_ink_and_collapsed_toolbar() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestHelpInk"), None)?;
+        let bar = window(w!("YeogiPen.TestHelpBar"), Some(ink))?;
+        let display = monitor(-900, 0, 900, 600, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Marker, display)?;
+        s.toolbar.toggle(display.work)?;
+        let p = Pt::new(60., 60.);
+        s.board.begin(Tool::Pen, p, 0, 4., 1.);
+        s.board.finish(p);
+        s.paint_layer()?;
+        let before = s.layer.bitmap.pixels().to_vec();
+        let mut m = MSG {
+            hwnd: ink,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_F1.0 as usize),
+            ..Default::default()
+        };
+        s.process(&m)?;
+        assert!(s.help_open && s.layer.bitmap.pixels() != before);
+        m.wParam = WPARAM(VK_DELETE.0 as usize);
+        s.process(&m)?;
+        m.message = WM_LBUTTONDOWN;
+        s.process(&m)?;
+        assert!(s.board.items.len() == 1 && !s.board.dragging());
+        m.message = WM_KEYDOWN;
+        m.wParam = WPARAM(VK_ESCAPE.0 as usize);
+        s.process(&m)?;
+        assert!(!s.help_open && !s.finished && s.toolbar.collapsed());
+        assert!(s.layer.bitmap.pixels() == before && s.board.can_undo());
+        assert_eq!(s.tool, Tool::Marker);
+        m.wParam = WPARAM(VK_F1.0 as usize);
+        s.process(&m)?;
+        s.process(&m)?;
+        assert!(!s.help_open);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
     #[test]
     fn three_displays_keep_separate_ink_and_history() -> Result<()> {
         let center = monitor(0, 0, 1280, 720, 1.);
