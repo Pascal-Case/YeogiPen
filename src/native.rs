@@ -27,6 +27,7 @@ pub const RESET_DISPLAY: u32 = WM_APP + 3;
 pub const CAPTURE_LOST: u32 = WM_APP + 4;
 pub const READD_TRAY: u32 = WM_APP + 5;
 pub const TRAY_ACTION: u32 = WM_APP + 6;
+pub const TOGGLE_PAUSE: i32 = 6;
 pub const TOGGLE_VISIBILITY: i32 = 5;
 
 pub fn alert(body: &str) {
@@ -142,7 +143,7 @@ pub fn window(class: PCWSTR, owner: Option<HWND>) -> Result<HWND> {
             )?,
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 {
+        if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
         let mut ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
@@ -165,7 +166,7 @@ pub fn window(class: PCWSTR, owner: Option<HWND>) -> Result<HWND> {
         )
     }
 }
-pub fn set_input(hwnd: HWND, pass: bool, cursor: PCWSTR) -> Result<()> {
+pub fn set_passthrough(hwnd: HWND, pass: bool) -> Result<()> {
     unsafe {
         let mask = WS_EX_TRANSPARENT.0 as isize;
         let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -181,11 +182,6 @@ pub fn set_input(hwnd: HWND, pass: bool, cursor: PCWSTR) -> Result<()> {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
             )?;
-        }
-        let handle = LoadCursorW(None, cursor)?;
-        SetClassLongPtrW(hwnd, GCLP_HCURSOR, handle.0 as isize);
-        if !pass {
-            SetCursor(Some(handle));
         }
         Ok(())
     }
@@ -235,6 +231,7 @@ pub struct Tray {
     pub toggle_key: bool,
     pub quick_key: bool,
     pub visibility_key: bool,
+    pub pause_key: bool,
 }
 impl Tray {
     pub fn new(hwnd: HWND) -> Result<Self> {
@@ -282,6 +279,13 @@ impl Tray {
                 toggle_key,
                 quick_key,
                 visibility_key,
+                pause_key: RegisterHotKey(
+                    Some(hwnd),
+                    TOGGLE_PAUSE,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    b'V' as u32,
+                )
+                .is_ok(),
             })
         }
     }
@@ -346,6 +350,9 @@ impl Drop for Tray {
             }
             if self.quick_key {
                 let _ = UnregisterHotKey(Some(self.data.hWnd), 2);
+            }
+            if self.pause_key {
+                let _ = UnregisterHotKey(Some(self.data.hWnd), TOGGLE_PAUSE);
             }
             if self.visibility_key {
                 let _ = UnregisterHotKey(Some(self.data.hWnd), TOGGLE_VISIBILITY);

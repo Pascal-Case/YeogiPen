@@ -81,6 +81,17 @@ impl Bitmap {
             Ok(result)
         }
     }
+    pub fn with_unselected<T>(&self, copy: impl FnOnce(HBITMAP) -> Result<T>) -> Result<T> {
+        unsafe {
+            let previous = SelectObject(self.dc, self.old);
+            if previous.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            let result = copy(self.bitmap);
+            SelectObject(self.dc, previous);
+            result
+        }
+    }
     pub fn pixels(&self) -> &[u8] {
         // The DIB has one tightly packed BGRA row per physical monitor row.
         // We read it only after EndDraw or GdiFlush, on the window thread.
@@ -123,6 +134,87 @@ impl Drop for Bitmap {
     }
 }
 
+// The selected pixels live on the render target only while the frozen view is active.
+pub struct Zoom {
+    image: ID2D1Bitmap,
+    size: Pt,
+    viewport: Pt,
+    pub origin: Pt,
+    pub factor: f32,
+}
+
+impl Zoom {
+    pub fn new(surface: &Surface, size: SIZE, rgb: &[u8]) -> Result<Self> {
+        let (width, height) = (size.cx as u32, size.cy as u32);
+        if width == 0 || height == 0 || rgb.len() != width as usize * height as usize * 3 {
+            return Err(Error::new(E_INVALIDARG, "확대할 영역의 크기를 확인하세요."));
+        }
+        let pixels: Vec<[u8; 4]> = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| [b, g, r, 255])
+            .collect();
+        let image = unsafe {
+            surface.target.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pixels.as_ptr().cast()),
+                width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )?
+        };
+        let screen = surface.bitmap.size;
+        let viewport = Pt::new(screen.cx as f32, screen.cy as f32);
+        let source = Pt::new(width as f32, height as f32);
+        let size = source * (viewport.X / source.X).min(viewport.Y / source.Y);
+        Ok(Self {
+            image,
+            size,
+            viewport,
+            origin: (viewport - size) * 0.5,
+            factor: 1.,
+        })
+    }
+    pub fn wheel(&mut self, steps: f32, anchor: Pt) {
+        let new_factor = (self.factor * 1.2_f32.powf(steps)).clamp(1., 8.);
+        let desired = anchor - (anchor - self.origin) * (new_factor / self.factor);
+        self.factor = new_factor;
+        let gap = self.viewport - self.size * self.factor;
+        let bounded = |value: f32, gap: f32| {
+            if gap >= 0. {
+                gap * 0.5
+            } else {
+                value.clamp(gap, 0.)
+            }
+        };
+        self.origin = Pt::new(bounded(desired.X, gap.X), bounded(desired.Y, gap.Y));
+    }
+    pub fn to_local(&self, point: Pt) -> Pt {
+        (point - self.origin) * self.factor.recip()
+    }
+    pub fn paint(&self, surface: &Surface) {
+        let size = self.size * self.factor;
+        let area = rect(self.origin.X, self.origin.Y, size.X, size.Y);
+        unsafe {
+            surface.target.Clear(Some(&rgba(0x101a29, 1.)));
+            surface.target.DrawBitmap(
+                &self.image,
+                Some(&area),
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+}
+
 pub struct Surface {
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
@@ -139,6 +231,12 @@ impl Surface {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let target = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                // Concurrent offscreen tests must also work without a hardware renderer.
+                r#type: if cfg!(test) {
+                    D2D1_RENDER_TARGET_TYPE_SOFTWARE
+                } else {
+                    D2D1_RENDER_TARGET_TYPE_DEFAULT
+                },
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -185,6 +283,10 @@ impl Surface {
         interactive: bool,
         draw: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
+        self.draw(interactive, draw)?;
+        self.bitmap.present(hwnd, origin)
+    }
+    pub fn draw(&self, interactive: bool, draw: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         unsafe {
             self.target.BeginDraw();
             // Completely transparent pixels in a layered window pass clicks to the desktop.
@@ -192,9 +294,20 @@ impl Surface {
             self.target.Clear(Some(&rgba(0, alpha)));
             let result = draw(self);
             self.target.EndDraw(None, None)?;
-            result?;
+            result
         }
-        self.bitmap.present(hwnd, origin)
+    }
+    pub fn ink_transform(&self, zoom: Option<&Zoom>) {
+        let (factor, origin) = zoom.map_or((1., Pt::default()), |view| (view.factor, view.origin));
+        unsafe {
+            self.target.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: factor,
+                M22: factor,
+                M31: origin.X,
+                M32: origin.Y,
+                ..Default::default()
+            });
+        }
     }
     pub fn color(&self, rgb: u32, alpha: f32) {
         unsafe { self.brush.SetColor(&rgba(rgb, alpha)) }
@@ -209,6 +322,22 @@ impl Surface {
                 },
                 &self.brush,
             )
+        }
+    }
+    pub fn ellipse(&self, point: Pt, x: f32, y: f32, size: f32) {
+        if x > 0. && y > 0. {
+            unsafe {
+                self.target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point,
+                        radiusX: x,
+                        radiusY: y,
+                    },
+                    &self.brush,
+                    size,
+                    &self.round,
+                );
+            }
         }
     }
     pub fn line(&self, a: Pt, b: Pt, size: f32) {
@@ -228,6 +357,48 @@ impl Surface {
                     .DrawRoundedRectangle(&area, &self.brush, stroke, &self.round)
             }
         }
+    }
+    pub fn spotlight(&self, center: Pt, radius: f32, rectangular: bool) -> Result<()> {
+        let w = self.bitmap.size.cx as f32;
+        let h = self.bitmap.size.cy as f32;
+        self.color(0x060d1b, 0.67);
+        unsafe {
+            // Even-odd fill leaves the original pixels in the aperture untouched.
+            let mask = self.d2d.CreatePathGeometry()?;
+            let sink = mask.Open()?;
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            sink.BeginFigure(Pt::default(), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&[Pt::new(w, 0.), Pt::new(w, h), Pt::new(0., h)]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let r = radius;
+            if rectangular {
+                let half = r * 0.6;
+                sink.BeginFigure(center - Pt::new(r, half), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[
+                    center + Pt::new(r, -half),
+                    center + Pt::new(r, half),
+                    center + Pt::new(-r, half),
+                ]);
+            } else {
+                sink.BeginFigure(center - Pt::new(r, 0.), D2D1_FIGURE_BEGIN_FILLED);
+                for x in [r, -r] {
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: center + Pt::new(x, 0.),
+                        size: D2D_SIZE_F {
+                            width: r,
+                            height: r,
+                        },
+                        rotationAngle: 0.,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.target.FillGeometry(&mask, &self.brush, None);
+        }
+        Ok(())
     }
     fn path(&self, pts: &[Pt], offset: Pt, size: f32) -> Result<()> {
         if pts.len() == 1 {
@@ -298,14 +469,15 @@ impl Surface {
         Ok(())
     }
     pub fn number(&self, center: Pt, diameter: f32, color: u32, number: u32) -> Result<()> {
+        let contrast = if color == 0 { 0xffffff } else { 0x101a29 };
         let label = number.to_string();
         let font = diameter * 0.58;
         let width = self.measure(&label, font, 1000.)?.X;
-        self.color(0x101a29, 1.);
+        self.color(contrast, 1.);
         self.disk(center, diameter * 0.5);
         self.color(color, 1.);
         self.disk(center, diameter * 0.45);
-        self.color(0x101a29, 1.);
+        self.color(contrast, 1.);
         self.label(&label, font * (diameter * 0.74 / width).min(1.), center)
     }
     pub fn element(&self, el: &Element, opacity: f32) -> Result<()> {
@@ -314,10 +486,17 @@ impl Surface {
         self.color(el.color, opacity * if el.marker { 0.36 } else { 1. });
         match &el.shape {
             Shape::Path(pts) => self.path(pts, o, size)?,
+            Shape::Line(a, b) => self.line(*a + o, *b + o, size),
             Shape::Arrow(a, b) => {
                 self.line(*a + o, *b + o, size);
                 self.path(&arrow_head(*a, *b, size), o, size)?;
             }
+            Shape::Ellipse(a, b) => self.ellipse(
+                (*a + *b) * 0.5 + o,
+                (b.X - a.X).abs() * 0.5,
+                (b.Y - a.Y).abs() * 0.5,
+                size,
+            ),
             Shape::Rect(a, b) => self.box_area(
                 rect(
                     a.X.min(b.X) + o.X,
@@ -337,7 +516,10 @@ impl Surface {
                     extent.X + gap * 2.,
                     extent.Y + gap,
                 );
-                self.color(0x101a27, 0.94 * opacity);
+                self.color(
+                    if el.color == 0 { 0xffffff } else { 0x101a27 },
+                    0.94 * opacity,
+                );
                 self.box_area(bg, gap, 0.);
                 self.color(el.color, opacity);
                 let layout = self.layout(value, size, extent.X + 0.5)?;

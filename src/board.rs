@@ -1,7 +1,7 @@
 use std::rc::Rc;
 pub use windows_numerics::Vector2 as Pt;
 
-pub const COLORS: [u32; 3] = [0xff514b, 0x3495ff, 0xffcd32];
+pub const COLORS: [u32; 5] = [0xff514b, 0x3495ff, 0xffcd32, 0x000000, 0xffffff];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -11,7 +11,9 @@ pub enum Tool {
     Pen,
     Marker,
     Arrow,
+    Line,
     Rect,
+    Ellipse,
     Text,
     Number,
     Move,
@@ -22,7 +24,9 @@ pub enum Tool {
 pub enum Shape {
     Path(Rc<Vec<Pt>>),
     Arrow(Pt, Pt),
+    Line(Pt, Pt),
     Rect(Pt, Pt),
+    Ellipse(Pt, Pt),
     Text { value: Rc<str>, extent: Pt },
     Number(u32),
 }
@@ -62,9 +66,21 @@ impl Element {
                 pts.windows(2).any(|s| segment(s[0], s[1]))
                     || (pts.len() == 1 && segment(pts[0], pts[0]))
             }
+            Shape::Line(a, b) => segment(*a, *b),
             Shape::Arrow(a, b) => {
                 let [c, _, d] = arrow_head(*a, *b, self.size);
                 segment(*a, *b) || segment(c, *b) || segment(d, *b)
+            }
+            Shape::Ellipse(a, b) => {
+                let d = p - (*a + *b) * 0.5;
+                let x = (a.X - b.X).abs() * 0.5;
+                let y = (a.Y - b.Y).abs() * 0.5;
+                // Reject points outside the stroke's bounding box before testing the contour.
+                if d.X.abs() > x + r || d.Y.abs() > y + r {
+                    return false;
+                }
+                let inside = |rx: f32, ry: f32| (d.X / rx).powi(2) + (d.Y / ry).powi(2) <= 1.;
+                inside(x + r, y + r) && (x <= r || y <= r || !inside(x - r, y - r))
             }
             Shape::Rect(a, b) => {
                 let c = Pt::new(a.X, b.Y);
@@ -85,6 +101,29 @@ struct Gesture {
     index: Option<usize>,
     tool: Tool,
     scale: f32,
+    constrained: bool,
+    free_marker: Option<Shape>,
+}
+
+fn constrained_end(tool: Tool, start: Pt, p: Pt) -> Pt {
+    let d = p - start;
+    let (x, y) = (d.X.abs(), d.Y.abs());
+    let direction = Pt::new(d.X.signum(), d.Y.signum());
+    let offset = match tool {
+        Tool::Rect | Tool::Ellipse => direction * x.max(y),
+        Tool::Arrow | Tool::Line | Tool::Marker => {
+            // The diagonal sector starts halfway between the horizontal and 45 degrees.
+            if tool != Tool::Marker && x.min(y) >= x.max(y) * std::f32::consts::FRAC_PI_8.tan() {
+                direction * ((x + y) * 0.5)
+            } else if x >= y {
+                Pt::new(d.X, 0.)
+            } else {
+                Pt::new(0., d.Y)
+            }
+        }
+        _ => d,
+    };
+    start + offset
 }
 
 struct Snapshot {
@@ -207,7 +246,9 @@ impl Board {
                 self.preview = Some(Element {
                     shape: match tool {
                         Tool::Arrow => Shape::Arrow(p, p),
+                        Tool::Line => Shape::Line(p, p),
                         Tool::Rect => Shape::Rect(p, p),
+                        Tool::Ellipse => Shape::Ellipse(p, p),
                         _ => Shape::Path(Rc::new(vec![p])),
                     },
                     offset: Pt::default(),
@@ -224,18 +265,47 @@ impl Board {
             index,
             tool,
             scale,
+            constrained: false,
+            free_marker: None,
         });
         self.update(p);
+    }
+    pub fn constrain(&mut self, held: bool) {
+        let Some(g) = &mut self.drag else { return };
+        if self.preview.is_none() || g.constrained == held {
+            return;
+        }
+        g.constrained = held;
+        let point = g.previous;
+        self.update(point);
     }
     pub fn update(&mut self, p: Pt) {
         let Some(g) = &mut self.drag else { return };
         if let Some(el) = &mut self.preview {
+            // Keep collecting raw marker points so releasing Shift restores the original stroke.
+            if let Some(path) = g.free_marker.take() {
+                el.shape = path;
+            }
+            let endpoint = if g.constrained {
+                constrained_end(g.tool, g.start, p)
+            } else {
+                p
+            };
             match &mut el.shape {
-                Shape::Arrow(_, end) | Shape::Rect(_, end) => *end = p,
+                Shape::Line(_, end)
+                | Shape::Arrow(_, end)
+                | Shape::Rect(_, end)
+                | Shape::Ellipse(_, end) => *end = endpoint,
                 Shape::Path(pts) if (p - *pts.last().unwrap()).length_squared() > 0.16 => {
                     Rc::make_mut(pts).push(p);
                 }
                 _ => (),
+            }
+            if g.tool == Tool::Marker && g.constrained {
+                g.free_marker = Some(std::mem::replace(
+                    &mut el.shape,
+                    Shape::Line(g.start, endpoint),
+                ));
             }
         } else if let Some(i) = g.index {
             self.items[i].offset = g.before[i].offset + (p - g.start);
@@ -267,7 +337,14 @@ impl Board {
                 }
                 return Some(el);
             }
-            if matches!(g.tool, Tool::Arrow | Tool::Rect) && (p - g.start).length() < 2. {
+            if matches!(el.shape, Shape::Ellipse(a,b) if a.X == b.X || a.Y == b.Y) {
+                return None;
+            }
+            if matches!(
+                g.tool,
+                Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse
+            ) && (p - g.start).length() < 2.
+            {
                 return None;
             }
             self.items.push(el);
@@ -288,6 +365,87 @@ mod tests {
     fn line(b: &mut Board, t: Tool) {
         b.begin(t, p(100., 100.), 0, 4., 1.);
         b.finish(p(200., 200.));
+    }
+    #[test]
+    fn snapping_reacts_to_shift_without_moving_the_pointer() {
+        let mut b = Board::default();
+        let a = p(100., 100.);
+        let end = p(50., 70.);
+        b.begin(Tool::Ellipse, a, 0, 4., 1.);
+        b.update(end);
+        b.constrain(true);
+        assert!(
+            matches!(b.preview.as_ref().unwrap().shape, Shape::Ellipse(_, q) if q == p(50.,50.))
+        );
+        b.constrain(false);
+        assert!(matches!(b.preview.as_ref().unwrap().shape, Shape::Ellipse(_, q) if q == end));
+        b.constrain(true);
+        b.finish(end);
+        b.undo();
+        assert!(b.items.is_empty());
+        b.redo();
+        assert!(matches!(b.items[0].shape, Shape::Ellipse(_, q) if q == p(50.,50.)));
+        assert_eq!(constrained_end(Tool::Rect, a, p(100., 60.)), p(140., 60.));
+        assert_eq!(constrained_end(Tool::Arrow, a, end), p(60., 60.));
+        assert_eq!(constrained_end(Tool::Line, a, p(98., 60.)), p(100., 60.));
+    }
+    #[test]
+    fn marker_keeps_the_free_path_until_shift_is_committed() {
+        let mut b = Board::default();
+        b.begin(Tool::Marker, p(0., 0.), 0, 19., 1.);
+        b.constrain(true);
+        b.update(p(5., 20.));
+        b.update(p(100., 80.));
+        b.constrain(false);
+        assert!(matches!(&b.preview.as_ref().unwrap().shape, Shape::Path(pts) if pts.len()==3));
+        b.constrain(true);
+        b.finish(p(100., 80.));
+        assert!(b.items[0].marker);
+        assert!(matches!(b.items[0].shape, Shape::Line(_,q) if q == p(100.,0.)));
+    }
+    #[test]
+    fn straight_line_ignores_intermediate_points_and_empty_clicks() {
+        let mut b = Board::default();
+        let a = p(120., 40.);
+        let end = p(10., 40.);
+        b.begin(Tool::Line, a, COLORS[0], 4., 1.);
+        b.finish(a);
+        assert!(!b.can_undo());
+        b.begin(Tool::Line, a, COLORS[0], 4., 1.);
+        b.update(p(60., 100.));
+        b.finish(end);
+        assert!(b.items[0].hit(p(60., 40.), 0.));
+        assert!(!b.items[0].hit(p(60., 100.), 0.));
+        b.begin(Tool::Eraser, end, 0, 0., 1.);
+        b.finish(end);
+        assert!(b.items.is_empty());
+        b.undo();
+        assert!(matches!(b.items[0].shape, Shape::Line(_, _)));
+        b.redo();
+        assert!(b.items.is_empty());
+    }
+    #[test]
+    fn reversed_ellipse_has_a_selectable_outline_and_empty_center() {
+        let mut b = Board::default();
+        let start = p(160., 140.);
+        b.begin(Tool::Ellipse, start, COLORS[1], 4., 1.5);
+        b.update(p(40., 60.));
+        assert!(b.preview.as_ref().unwrap().hit(p(100., 60.), 0.));
+        b.cancel();
+        assert!(!b.can_undo());
+        b.begin(Tool::Ellipse, start, COLORS[1], 4., 1.5);
+        b.finish(p(40., 60.));
+        assert!(!b.items[0].hit(p(100., 100.), 4.));
+        b.begin(Tool::Move, p(40., 100.), 0, 0., 1.);
+        b.finish(p(70., 100.));
+        assert_eq!(b.items[0].offset, p(30., 0.));
+        b.begin(Tool::Eraser, p(190., 100.), 0, 0., 1.);
+        b.finish(p(190., 100.));
+        assert!(b.items.is_empty());
+        b.undo();
+        assert_eq!(b.items[0].color, COLORS[1]);
+        b.redo();
+        assert!(b.items.is_empty());
     }
     #[test]
     fn number_undo_redo_and_reset_belong_to_each_board() {
@@ -351,13 +509,26 @@ mod tests {
     }
     #[test]
     fn undo_is_per_gesture() {
-        for tool in [Tool::Pen, Tool::Marker, Tool::Arrow, Tool::Rect] {
+        for tool in [
+            Tool::Pen,
+            Tool::Marker,
+            Tool::Arrow,
+            Tool::Rect,
+            Tool::Line,
+            Tool::Ellipse,
+        ] {
             let mut b = Board::default();
             line(&mut b, tool);
-            b.begin(Tool::Move, p(100., 100.), 0, 4., 1.);
+            let edge = if tool == Tool::Ellipse {
+                p(150., 100.)
+            } else {
+                p(100., 100.)
+            };
+            b.begin(Tool::Move, edge, 0, 4., 1.);
+            assert!(b.dragging());
             b.update(p(215., 300.));
             b.cancel();
-            assert!(b.items[0].hit(p(100., 100.), 0.));
+            assert!(b.items[0].hit(edge, 0.));
             b.begin(Tool::Eraser, p(50., 100.), 0, 4., 1.);
             b.finish(p(300., 100.));
             assert!(b.items.is_empty());
