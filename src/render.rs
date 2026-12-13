@@ -185,6 +185,9 @@ impl Zoom {
         };
         self.origin = Pt::new(bounded(desired.X, gap.X), bounded(desired.Y, gap.Y));
     }
+    pub fn to_local(&self, point: Pt) -> Pt {
+        (point - self.origin) * self.factor.recip()
+    }
     pub fn paint(&self, surface: &Surface) {
         let size = self.size * self.factor;
         let area = rect(self.origin.X, self.origin.Y, size.X, size.Y);
@@ -273,6 +276,18 @@ impl Surface {
             result?;
         }
         self.bitmap.present(hwnd, origin)
+    }
+    pub fn ink_transform(&self, zoom: Option<&Zoom>) {
+        let (factor, origin) = zoom.map_or((1., Pt::default()), |view| (view.factor, view.origin));
+        unsafe {
+            self.target.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: factor,
+                M22: factor,
+                M31: origin.X,
+                M32: origin.Y,
+                ..Default::default()
+            });
+        }
     }
     pub fn color(&self, rgb: u32, alpha: f32) {
         unsafe { self.brush.SetColor(&rgba(rgb, alpha)) }

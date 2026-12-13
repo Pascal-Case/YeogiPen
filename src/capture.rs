@@ -122,6 +122,20 @@ fn compose(background: &[u8], ink: &[u8]) -> Vec<u8> {
 }
 
 impl Picture {
+    pub fn from_opaque_layer(layer: &Bitmap) -> Self {
+        let rgb = layer
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[b, g, r, _]| [r, g, b])
+            .collect();
+        Self {
+            size: layer.size,
+            rgb,
+        }
+    }
+
     pub fn zoom(&self, surface: &Surface) -> Result<crate::render::Zoom> {
         crate::render::Zoom::new(surface, self.size, &self.rgb)
     }
