@@ -242,11 +242,11 @@ impl Session {
                     zoom.view.paint(g);
                     g.ink_transform(Some(&zoom.view));
                 }
+                let now = Instant::now();
                 let draw_ink = || -> Result<()> {
                     for item in self.board.items.iter().chain(&self.board.preview) {
                         g.element(item, 1.)?;
                     }
-                    let now = Instant::now();
                     for flash in &self.flashes {
                         g.element(&flash.stroke, flash.opacity(now))?;
                     }
@@ -273,7 +273,7 @@ impl Session {
                     g.label("클립보드에 복사했습니다", 14. * s, Pt::new(x, 49. * s))?;
                 }
                 self.laser
-                    .paint(g, Instant::now(), self.monitor.scale, COLORS[self.color]);
+                    .paint(g, now, self.monitor.scale, COLORS[self.color]);
                 Ok(())
             },
         )
@@ -606,13 +606,14 @@ impl Session {
     fn capture(&mut self, region: Option<RECT>, destination: Destination) -> Result<()> {
         self.toolbar.hover = None;
         show(self.bar, false);
-        show(self.ink, false);
         let picture = if self.zoom.is_some() {
             Ok(Picture::from_opaque_layer(&self.layer.bitmap))
         } else {
-            Picture::grab(self.monitor.origin, &self.layer.bitmap)
+            show(self.ink, false);
+            let result = Picture::grab(self.monitor.origin, &self.layer.bitmap);
+            show(self.ink, true);
+            result
         };
-        show(self.ink, true);
         let outcome = (|| {
             let picture = picture?;
             let picture = if let Some(area) = region {
@@ -892,6 +893,10 @@ impl Session {
             if self.selection.is_some() && self.selection_input(msg, p)? {
                 return Ok(true);
             }
+            // Never pass clicks through an opaque frozen screen to the live app behind it.
+            if self.zoom.is_some() && kind == WM_KEYDOWN && key == VK_SPACE.0 {
+                return Ok(true);
+            }
             if kind == WM_MOUSEWHEEL && self.zoom.is_some() {
                 if !self.board.dragging() && self.selection.is_none() && self.editor.is_none() {
                     self.zoom_wheel(msg)?;
@@ -1118,6 +1123,13 @@ mod tests {
         s.board.add_text(a, "원본", 26., COLORS[2], a);
         let make_view = |s: &Session| Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[0; 18]);
         s.enter_zoom(make_view(&s)?);
+        let space = MSG {
+            hwnd: ink,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_SPACE.0 as usize),
+            ..Default::default()
+        };
+        assert!(s.process(&space)? && s.zoom.is_some());
         s.tool = Tool::Pen;
         s.heavy = true;
         s.begin(a)?;
