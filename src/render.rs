@@ -81,6 +81,17 @@ impl Bitmap {
             Ok(result)
         }
     }
+    pub fn with_unselected<T>(&self, copy: impl FnOnce(HBITMAP) -> Result<T>) -> Result<T> {
+        unsafe {
+            let previous = SelectObject(self.dc, self.old);
+            if previous.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            let result = copy(self.bitmap);
+            SelectObject(self.dc, previous);
+            result
+        }
+    }
     pub fn pixels(&self) -> &[u8] {
         // The DIB has one tightly packed BGRA row per physical monitor row.
         // We read it only after EndDraw or GdiFlush, on the window thread.
@@ -272,6 +283,10 @@ impl Surface {
         interactive: bool,
         draw: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
+        self.draw(interactive, draw)?;
+        self.bitmap.present(hwnd, origin)
+    }
+    pub fn draw(&self, interactive: bool, draw: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         unsafe {
             self.target.BeginDraw();
             // Completely transparent pixels in a layered window pass clicks to the desktop.
@@ -279,9 +294,8 @@ impl Surface {
             self.target.Clear(Some(&rgba(0, alpha)));
             let result = draw(self);
             self.target.EndDraw(None, None)?;
-            result?;
+            result
         }
-        self.bitmap.present(hwnd, origin)
     }
     pub fn ink_transform(&self, zoom: Option<&Zoom>) {
         let (factor, origin) = zoom.map_or((1., Pt::default()), |view| (view.factor, view.origin));
@@ -455,14 +469,15 @@ impl Surface {
         Ok(())
     }
     pub fn number(&self, center: Pt, diameter: f32, color: u32, number: u32) -> Result<()> {
+        let contrast = if color == 0 { 0xffffff } else { 0x101a29 };
         let label = number.to_string();
         let font = diameter * 0.58;
         let width = self.measure(&label, font, 1000.)?.X;
-        self.color(0x101a29, 1.);
+        self.color(contrast, 1.);
         self.disk(center, diameter * 0.5);
         self.color(color, 1.);
         self.disk(center, diameter * 0.45);
-        self.color(0x101a29, 1.);
+        self.color(contrast, 1.);
         self.label(&label, font * (diameter * 0.74 / width).min(1.), center)
     }
     pub fn element(&self, el: &Element, opacity: f32) -> Result<()> {
@@ -501,7 +516,10 @@ impl Surface {
                     extent.X + gap * 2.,
                     extent.Y + gap,
                 );
-                self.color(0x101a27, 0.94 * opacity);
+                self.color(
+                    if el.color == 0 { 0xffffff } else { 0x101a27 },
+                    0.94 * opacity,
+                );
                 self.box_area(bg, gap, 0.);
                 self.color(el.color, opacity);
                 let layout = self.layout(value, size, extent.X + 0.5)?;

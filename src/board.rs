@@ -1,7 +1,7 @@
 use std::rc::Rc;
 pub use windows_numerics::Vector2 as Pt;
 
-pub const COLORS: [u32; 3] = [0xff514b, 0x3495ff, 0xffcd32];
+pub const COLORS: [u32; 5] = [0xff514b, 0x3495ff, 0xffcd32, 0x000000, 0xffffff];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
