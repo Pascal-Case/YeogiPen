@@ -70,7 +70,7 @@ impl Button {
             Undo => "실행 취소  Ctrl+Z",
             Redo => "다시 실행  Ctrl+Y",
             Clear => "모두 지우기  Del",
-            Capture => "이 화면과 필기 저장  Ctrl+S",
+            Capture => "화면 저장 Ctrl+S  ·  영역 저장 Ctrl+Shift+S",
             Collapse => "도구 막대 접기  Tab",
             Quit => "여기펜 완전히 종료",
         }
