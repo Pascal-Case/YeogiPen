@@ -12,6 +12,7 @@ pub enum Tool {
     Arrow,
     Rect,
     Text,
+    Number,
     Move,
     Eraser,
 }
@@ -22,6 +23,7 @@ pub enum Shape {
     Arrow(Pt, Pt),
     Rect(Pt, Pt),
     Text { value: Rc<str>, extent: Pt },
+    Number(u32),
 }
 
 #[derive(Clone)]
@@ -54,6 +56,7 @@ impl Element {
         let r = self.size * 0.5 + slack;
         let segment = |a, b| near(p, a, b, r);
         match &self.shape {
+            Shape::Number(_) => p.length_squared() <= r * r,
             Shape::Path(pts) => {
                 pts.windows(2).any(|s| segment(s[0], s[1]))
                     || (pts.len() == 1 && segment(pts[0], pts[0]))
@@ -83,14 +86,20 @@ struct Gesture {
     scale: f32,
 }
 
+struct Snapshot {
+    items: Vec<Element>,
+    last_number: u32,
+}
+
 // Paths and text are shared between snapshots. A drag creates just one undo entry.
 #[derive(Default)]
 pub struct Board {
     pub items: Vec<Element>,
     pub preview: Option<Element>,
     drag: Option<Gesture>,
-    undo: Vec<Vec<Element>>,
-    redo: Vec<Vec<Element>>,
+    last_number: u32,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
 }
 impl Board {
     pub fn dragging(&self) -> bool {
@@ -106,26 +115,47 @@ impl Board {
         if self.undo.len() >= 64 {
             self.undo.remove(0);
         }
-        self.undo.push(before);
+        self.undo.push(Snapshot {
+            items: before,
+            last_number: self.last_number,
+        });
         self.redo.clear();
+    }
+    fn restore(&mut self, mut state: Snapshot) -> Snapshot {
+        std::mem::swap(&mut self.items, &mut state.items);
+        std::mem::swap(&mut self.last_number, &mut state.last_number);
+        state
     }
     pub fn undo(&mut self) {
         self.cancel();
         if let Some(last) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.items, last));
+            let current = self.restore(last);
+            self.redo.push(current);
         }
     }
     pub fn redo(&mut self) {
         self.cancel();
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.items, next));
+            let current = self.restore(next);
+            self.undo.push(current);
         }
     }
     pub fn clear(&mut self) {
         self.cancel();
-        if !self.items.is_empty() {
+        if !self.items.is_empty() || self.last_number != 0 {
             let prev = std::mem::take(&mut self.items);
             self.remember(prev);
+            self.last_number = 0;
+        }
+    }
+    pub fn next_number(&self) -> u32 {
+        self.last_number.saturating_add(1)
+    }
+    pub fn reset_numbering(&mut self) {
+        self.cancel();
+        if self.last_number != 0 {
+            self.remember(self.items.clone());
+            self.last_number = 0;
         }
     }
     pub fn add_text(&mut self, origin: Pt, text: &str, size: f32, color: u32, extent: Pt) {
@@ -149,6 +179,18 @@ impl Board {
     }
     pub fn begin(&mut self, tool: Tool, p: Pt, color: u32, size: f32, scale: f32) {
         self.cancel();
+        if tool == Tool::Number {
+            self.remember(self.items.clone());
+            self.last_number = self.next_number();
+            self.items.push(Element {
+                shape: Shape::Number(self.last_number),
+                offset: p,
+                color,
+                size,
+                marker: false,
+            });
+            return;
+        }
         let before = self.items.clone();
         let mut index = None;
         match tool {
@@ -245,6 +287,51 @@ mod tests {
     fn line(b: &mut Board, t: Tool) {
         b.begin(t, p(100., 100.), 0, 4., 1.);
         b.finish(p(200., 200.));
+    }
+    #[test]
+    fn number_undo_redo_and_reset_belong_to_each_board() {
+        let mut b = Board::default();
+        let other = Board::default();
+        for x in [40., 120.] {
+            b.begin(Tool::Number, p(x, 50.), COLORS[2], 34., 1.);
+        }
+        assert!(matches!(b.items[1].shape, Shape::Number(2)));
+        assert_eq!(b.items[1].color, COLORS[2]);
+        b.undo();
+        assert_eq!(b.next_number(), 2);
+        b.redo();
+        assert_eq!(b.next_number(), 3);
+        b.reset_numbering();
+        assert_eq!(b.next_number(), 1);
+        assert_eq!(b.items.len(), 2);
+        b.undo();
+        assert_eq!(b.next_number(), 3);
+        assert_eq!(other.next_number(), 1);
+        b.clear();
+        assert_eq!(b.next_number(), 1);
+        b.undo();
+        assert_eq!(b.next_number(), 3);
+    }
+    #[test]
+    fn moving_and_erasing_never_renumber_existing_stamps() {
+        let mut b = Board::default();
+        let a = p(40., 50.);
+        let end = p(100., 90.);
+        b.begin(Tool::Number, a, COLORS[1], 34., 1.);
+        b.begin(Tool::Move, a, 0, 4., 1.);
+        b.finish(end);
+        assert!(b.items[0].hit(end, 0.) && !b.items[0].hit(a, 0.));
+        b.begin(Tool::Eraser, end, 0, 4., 1.);
+        b.finish(end);
+        assert!(b.items.is_empty());
+        assert_eq!(b.next_number(), 2);
+        b.undo();
+        assert!(matches!(b.items[0].shape, Shape::Number(1)));
+        b.undo();
+        assert!(b.items[0].hit(a, 0.));
+        b.redo();
+        b.redo();
+        assert!(b.items.is_empty() && b.next_number() == 2);
     }
     #[test]
     fn newest_element_moves_and_keeps_shape() {

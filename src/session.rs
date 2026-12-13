@@ -262,6 +262,7 @@ impl Session {
         let pair = match self.tool {
             Tool::Marker => [19., 32.],
             Tool::Text => [24., 36.],
+            Tool::Number => [34., 46.],
             _ => [4., 8.],
         };
         pair[self.heavy as usize] * self.monitor.scale
@@ -285,6 +286,10 @@ impl Session {
         } else {
             self.board
                 .begin(self.tool, point, color, self.width(), self.monitor.scale);
+            if self.tool == Tool::Number {
+                self.paint_layer()?;
+                return self.paint_bar();
+            }
             if self.board.dragging() {
                 unsafe {
                     SetCapture(self.ink);
@@ -449,6 +454,11 @@ impl Session {
                 b'R' => ToolBtn(Tool::Rect),
                 b'E' => ToolBtn(Tool::Eraser),
                 b'M' => ToolBtn(Tool::Move),
+                b'N' if key_down(VK_SHIFT) => {
+                    self.board.reset_numbering();
+                    return self.select(Tool::Number);
+                }
+                b'N' => ToolBtn(Tool::Number),
                 b'T' => ToolBtn(Tool::Text),
                 b'1'..=b'3' => Color(key as usize - b'1' as usize),
                 b'B' => Size,
@@ -545,6 +555,10 @@ impl Session {
             match kind {
                 WM_LBUTTONDOWN => {
                     if let Some(b) = self.toolbar.hit(p) {
+                        if b == Button::ToolBtn(Tool::Text) && key_down(VK_SHIFT) {
+                            self.select(Tool::Number)?;
+                            return Ok(true);
+                        }
                         self.action(b, p)?;
                     }
                 }
@@ -608,6 +622,40 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use windows::core::w;
+
+    #[test]
+    fn numbered_clicks_render_and_resume_per_monitor() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestNumberInk"), None)?;
+        let bar = window(w!("YeogiPen.TestNumberBar"), Some(ink))?;
+        let left = monitor(-900, -50, 900, 600, 1.5);
+        let right = monitor(0, 0, 1024, 768, 1.);
+        let mut s = Session::new(ink, bar, Tool::Number, left)?;
+        let p = Pt::new(100., 100.);
+        s.begin(p)?;
+        assert_eq!(s.board.next_number(), 2);
+        assert_eq!(s.board.items[0].size, 51.);
+        assert!(
+            s.layer
+                .bitmap
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] == 255)
+        );
+        s.switch_monitor(right)?;
+        assert_eq!(s.board.next_number(), 1);
+        s.begin(p)?;
+        s.begin(Pt::new(200., 200.))?;
+        s.switch_monitor(left)?;
+        assert_eq!(s.board.next_number(), 2);
+        s.board.reset_numbering();
+        s.switch_monitor(right)?;
+        assert_eq!(s.board.next_number(), 3);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
 
     fn monitor(x: i32, y: i32, width: i32, height: i32, scale: f32) -> Monitor {
         Monitor {
