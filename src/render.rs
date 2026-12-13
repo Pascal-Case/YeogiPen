@@ -211,6 +211,22 @@ impl Surface {
             )
         }
     }
+    pub fn ellipse(&self, point: Pt, x: f32, y: f32, size: f32) {
+        if x > 0. && y > 0. {
+            unsafe {
+                self.target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point,
+                        radiusX: x,
+                        radiusY: y,
+                    },
+                    &self.brush,
+                    size,
+                    &self.round,
+                );
+            }
+        }
+    }
     pub fn line(&self, a: Pt, b: Pt, size: f32) {
         unsafe { self.target.DrawLine(a, b, &self.brush, size, &self.round) }
     }
@@ -318,6 +334,12 @@ impl Surface {
                 self.line(*a + o, *b + o, size);
                 self.path(&arrow_head(*a, *b, size), o, size)?;
             }
+            Shape::Ellipse(a, b) => self.ellipse(
+                (*a + *b) * 0.5 + o,
+                (b.X - a.X).abs() * 0.5,
+                (b.Y - a.Y).abs() * 0.5,
+                size,
+            ),
             Shape::Rect(a, b) => self.box_area(
                 rect(
                     a.X.min(b.X) + o.X,

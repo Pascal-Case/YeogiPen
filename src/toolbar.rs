@@ -59,7 +59,7 @@ impl Button {
             ToolBtn(Pen) => "펜  P",
             ToolBtn(Marker) => "형광펜  H",
             ToolBtn(Arrow) => "화살표  A",
-            ToolBtn(Rect) => "사각형  R",
+            ToolBtn(Rect | Ellipse) => "사각형 R  ·  우클릭 또는 O 원형·타원",
             ToolBtn(Text | Number) => "텍스트 T  ·  Shift+클릭 또는 N 번호  ·  Shift+N 번호 초기화",
             ToolBtn(Move) => "요소 이동  M",
             ToolBtn(Eraser) => "지우개  E",
@@ -221,7 +221,11 @@ impl Toolbar {
             for b in ORDER {
                 let x = b.center() * s;
                 let pos = Pt::new(x, ROW * s);
-                let active = b == ToolBtn(tool) || (b == ToolBtn(Quick) && tool == Laser);
+                let active = b == ToolBtn(tool)
+                    || matches!(
+                        (b, tool),
+                        (ToolBtn(Quick), Laser) | (ToolBtn(Rect), Ellipse)
+                    );
                 let dim = match b {
                     Undo => !board.can_undo(),
                     Redo => !board.can_redo(),
@@ -246,6 +250,7 @@ impl Toolbar {
                 g.color(if active { MINT } else { FG }, if dim { 0.34 } else { 1. });
                 match b {
                     Quit => g.label("앱 종료", 14. * s, pos)?,
+                    ToolBtn(Rect) if tool == Ellipse => g.ellipse(pos, 10. * s, 7. * s, 2. * s),
                     ToolBtn(Quick) if tool == Laser => {
                         g.color(COLORS[color], 0.4);
                         g.disk(pos, 11. * s);
