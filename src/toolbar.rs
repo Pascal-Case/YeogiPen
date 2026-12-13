@@ -588,7 +588,7 @@ fn swatch(g: &Surface, p: Pt, s: f32, i: usize) {
     g.disk(p, 10. * s);
 }
 // Icons share the same 24-unit drawing grid, independent of installed icon fonts.
-fn icon(g: &Surface, center: Pt, s: f32, b: Button) {
+pub(crate) fn icon(g: &Surface, center: Pt, s: f32, b: Button) {
     let at = |x: f32, y: f32| center + Pt::new(x - 12., y - 12.) * s;
     let path = |points: &[(i32, i32)]| {
         for pair in points.windows(2) {

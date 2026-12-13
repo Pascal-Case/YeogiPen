@@ -1,6 +1,7 @@
 use crate::{
     board::{Board, COLORS, Element, Pt, Tool},
     capture::{self, Destination, Picture},
+    cursor::Pointer,
     native::*,
     render::{Surface, Zoom},
     toolbar::{Button, Mode, Page, Popup, Side, Toolbar, View},
@@ -19,6 +20,7 @@ use windows::{
 
 pub struct Session {
     ink: HWND,
+    pointer: Pointer,
     bar: HWND,
     monitor: Monitor,
     layer: Surface,
@@ -153,6 +155,7 @@ impl Session {
     fn new(ink: HWND, bar: HWND, tool: Tool, monitor: Monitor) -> Result<Self> {
         Ok(Self {
             ink,
+            pointer: Pointer::new(ink),
             bar,
             layer: Surface::new(monitor.size)?,
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
@@ -370,16 +373,22 @@ impl Session {
             self.monitor,
             &self.view(),
         )?);
+        self.refresh_cursor()?;
         if self.tool == Tool::Cursor {
-            set_input(self.ink, false, IDC_ARROW)?;
-            self.focus_ink();
+            set_passthrough(self.ink, false)?;
             self.paint_layer()?;
         }
+        // The toolbar and its owned menus use WS_EX_NOACTIVATE.
+        self.focus_ink();
         Ok(())
     }
     fn close_popup(&mut self) -> Result<()> {
-        if self.popup.take().is_some() && self.tool == Tool::Cursor {
-            set_input(self.ink, true, IDC_ARROW)?;
+        if self.popup.take().is_none() {
+            return Ok(());
+        }
+        self.refresh_cursor()?;
+        if self.tool == Tool::Cursor {
+            set_passthrough(self.ink, true)?;
             self.paint_layer()?;
             self.return_to_desktop()?;
         }
@@ -394,7 +403,33 @@ impl Session {
         };
         self.select(next)
     }
-    fn paint_bar(&self) -> Result<()> {
+    fn pointer_tool(&self) -> Button {
+        if self.holding_space || self.help_open || self.popup.is_some() {
+            Button::ToolBtn(Tool::Cursor)
+        } else if let Some(selection) = &self.selection {
+            match selection.destination {
+                Destination::Png => Button::Capture,
+                Destination::Clipboard => Button::CopyArea,
+                Destination::Zoom => Button::Magnify,
+            }
+        } else if self.spotlight.is_some() {
+            Button::Spotlight
+        } else if self.fixed && matches!(self.tool, Tool::Rect | Tool::Ellipse) {
+            Button::Fixed(self.tool)
+        } else {
+            Button::ToolBtn(self.tool)
+        }
+    }
+    fn refresh_cursor(&mut self) -> Result<()> {
+        self.pointer.update(
+            self.pointer_tool(),
+            COLORS[self.color],
+            self.heavy,
+            self.monitor.scale,
+        )
+    }
+    fn paint_bar(&mut self) -> Result<()> {
+        self.refresh_cursor()?;
         if self.normal {
             self.toolbar.paint(
                 self.bar,
@@ -528,13 +563,7 @@ impl Session {
             self.finished = true;
             return Ok(());
         }
-        let cursor = match tool {
-            Tool::Move => IDC_SIZEALL,
-            Tool::Text => IDC_IBEAM,
-            Tool::Cursor => IDC_ARROW,
-            _ => IDC_CROSS,
-        };
-        set_input(self.ink, pass, cursor)?;
+        set_passthrough(self.ink, pass)?;
         self.paint_layer()?;
         show(self.ink, true);
         if pass {
@@ -736,7 +765,8 @@ impl Session {
         });
         show(self.bar, false);
         self.focus_ink();
-        set_input(self.ink, false, IDC_CROSS)?;
+        set_passthrough(self.ink, false)?;
+        self.refresh_cursor()?;
         self.paint_layer()
     }
     fn end_selection(&mut self, region: Option<RECT>) -> Result<()> {
@@ -1023,7 +1053,8 @@ impl Session {
         }
         self.holding_space = true;
         self.toolbar.hover = None;
-        set_input(self.ink, true, IDC_ARROW)?;
+        set_passthrough(self.ink, true)?;
+        self.refresh_cursor()?;
         show(self.bar, false);
         self.return_to_desktop()
     }
@@ -1158,7 +1189,7 @@ impl Session {
         self.close_popup()?;
         self.help_open = !self.help_open;
         if self.tool == Tool::Cursor {
-            set_input(self.ink, !self.help_open, IDC_ARROW)?;
+            set_passthrough(self.ink, !self.help_open)?;
             if self.help_open {
                 self.focus_ink();
             } else {

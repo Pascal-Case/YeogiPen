@@ -166,7 +166,7 @@ pub fn window(class: PCWSTR, owner: Option<HWND>) -> Result<HWND> {
         )
     }
 }
-pub fn set_input(hwnd: HWND, pass: bool, cursor: PCWSTR) -> Result<()> {
+pub fn set_passthrough(hwnd: HWND, pass: bool) -> Result<()> {
     unsafe {
         let mask = WS_EX_TRANSPARENT.0 as isize;
         let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -182,11 +182,6 @@ pub fn set_input(hwnd: HWND, pass: bool, cursor: PCWSTR) -> Result<()> {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
             )?;
-        }
-        let handle = LoadCursorW(None, cursor)?;
-        SetClassLongPtrW(hwnd, GCLP_HCURSOR, handle.0 as isize);
-        if !pass {
-            SetCursor(Some(handle));
         }
         Ok(())
     }

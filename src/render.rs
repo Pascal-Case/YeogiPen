@@ -81,6 +81,17 @@ impl Bitmap {
             Ok(result)
         }
     }
+    pub fn with_unselected<T>(&self, copy: impl FnOnce(HBITMAP) -> Result<T>) -> Result<T> {
+        unsafe {
+            let previous = SelectObject(self.dc, self.old);
+            if previous.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            let result = copy(self.bitmap);
+            SelectObject(self.dc, previous);
+            result
+        }
+    }
     pub fn pixels(&self) -> &[u8] {
         // The DIB has one tightly packed BGRA row per physical monitor row.
         // We read it only after EndDraw or GdiFlush, on the window thread.
@@ -272,6 +283,10 @@ impl Surface {
         interactive: bool,
         draw: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
+        self.draw(interactive, draw)?;
+        self.bitmap.present(hwnd, origin)
+    }
+    pub fn draw(&self, interactive: bool, draw: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         unsafe {
             self.target.BeginDraw();
             // Completely transparent pixels in a layered window pass clicks to the desktop.
@@ -279,9 +294,8 @@ impl Surface {
             self.target.Clear(Some(&rgba(0, alpha)));
             let result = draw(self);
             self.target.EndDraw(None, None)?;
-            result?;
+            result
         }
-        self.bitmap.present(hwnd, origin)
     }
     pub fn ink_transform(&self, zoom: Option<&Zoom>) {
         let (factor, origin) = zoom.map_or((1., Pt::default()), |view| (view.factor, view.origin));
