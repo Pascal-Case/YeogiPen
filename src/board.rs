@@ -101,6 +101,29 @@ struct Gesture {
     index: Option<usize>,
     tool: Tool,
     scale: f32,
+    constrained: bool,
+    free_marker: Option<Shape>,
+}
+
+fn constrained_end(tool: Tool, start: Pt, p: Pt) -> Pt {
+    let d = p - start;
+    let (x, y) = (d.X.abs(), d.Y.abs());
+    let direction = Pt::new(d.X.signum(), d.Y.signum());
+    let offset = match tool {
+        Tool::Rect | Tool::Ellipse => direction * x.max(y),
+        Tool::Arrow | Tool::Line | Tool::Marker => {
+            // The diagonal sector starts halfway between the horizontal and 45 degrees.
+            if tool != Tool::Marker && x.min(y) >= x.max(y) * std::f32::consts::FRAC_PI_8.tan() {
+                direction * ((x + y) * 0.5)
+            } else if x >= y {
+                Pt::new(d.X, 0.)
+            } else {
+                Pt::new(0., d.Y)
+            }
+        }
+        _ => d,
+    };
+    start + offset
 }
 
 struct Snapshot {
@@ -242,21 +265,47 @@ impl Board {
             index,
             tool,
             scale,
+            constrained: false,
+            free_marker: None,
         });
         self.update(p);
+    }
+    pub fn constrain(&mut self, held: bool) {
+        let Some(g) = &mut self.drag else { return };
+        if self.preview.is_none() || g.constrained == held {
+            return;
+        }
+        g.constrained = held;
+        let point = g.previous;
+        self.update(point);
     }
     pub fn update(&mut self, p: Pt) {
         let Some(g) = &mut self.drag else { return };
         if let Some(el) = &mut self.preview {
+            // Keep collecting raw marker points so releasing Shift restores the original stroke.
+            if let Some(path) = g.free_marker.take() {
+                el.shape = path;
+            }
+            let endpoint = if g.constrained {
+                constrained_end(g.tool, g.start, p)
+            } else {
+                p
+            };
             match &mut el.shape {
                 Shape::Line(_, end)
                 | Shape::Arrow(_, end)
                 | Shape::Rect(_, end)
-                | Shape::Ellipse(_, end) => *end = p,
+                | Shape::Ellipse(_, end) => *end = endpoint,
                 Shape::Path(pts) if (p - *pts.last().unwrap()).length_squared() > 0.16 => {
                     Rc::make_mut(pts).push(p);
                 }
                 _ => (),
+            }
+            if g.tool == Tool::Marker && g.constrained {
+                g.free_marker = Some(std::mem::replace(
+                    &mut el.shape,
+                    Shape::Line(g.start, endpoint),
+                ));
             }
         } else if let Some(i) = g.index {
             self.items[i].offset = g.before[i].offset + (p - g.start);
@@ -288,7 +337,7 @@ impl Board {
                 }
                 return Some(el);
             }
-            if g.tool == Tool::Ellipse && (p.X == g.start.X || p.Y == g.start.Y) {
+            if matches!(el.shape, Shape::Ellipse(a,b) if a.X == b.X || a.Y == b.Y) {
                 return None;
             }
             if matches!(
@@ -316,6 +365,43 @@ mod tests {
     fn line(b: &mut Board, t: Tool) {
         b.begin(t, p(100., 100.), 0, 4., 1.);
         b.finish(p(200., 200.));
+    }
+    #[test]
+    fn snapping_reacts_to_shift_without_moving_the_pointer() {
+        let mut b = Board::default();
+        let a = p(100., 100.);
+        let end = p(50., 70.);
+        b.begin(Tool::Ellipse, a, 0, 4., 1.);
+        b.update(end);
+        b.constrain(true);
+        assert!(
+            matches!(b.preview.as_ref().unwrap().shape, Shape::Ellipse(_, q) if q == p(50.,50.))
+        );
+        b.constrain(false);
+        assert!(matches!(b.preview.as_ref().unwrap().shape, Shape::Ellipse(_, q) if q == end));
+        b.constrain(true);
+        b.finish(end);
+        b.undo();
+        assert!(b.items.is_empty());
+        b.redo();
+        assert!(matches!(b.items[0].shape, Shape::Ellipse(_, q) if q == p(50.,50.)));
+        assert_eq!(constrained_end(Tool::Rect, a, p(100., 60.)), p(140., 60.));
+        assert_eq!(constrained_end(Tool::Arrow, a, end), p(60., 60.));
+        assert_eq!(constrained_end(Tool::Line, a, p(98., 60.)), p(100., 60.));
+    }
+    #[test]
+    fn marker_keeps_the_free_path_until_shift_is_committed() {
+        let mut b = Board::default();
+        b.begin(Tool::Marker, p(0., 0.), 0, 19., 1.);
+        b.constrain(true);
+        b.update(p(5., 20.));
+        b.update(p(100., 80.));
+        b.constrain(false);
+        assert!(matches!(&b.preview.as_ref().unwrap().shape, Shape::Path(pts) if pts.len()==3));
+        b.constrain(true);
+        b.finish(p(100., 80.));
+        assert!(b.items[0].marker);
+        assert!(matches!(b.items[0].shape, Shape::Line(_,q) if q == p(100.,0.)));
     }
     #[test]
     fn straight_line_ignores_intermediate_points_and_empty_clicks() {

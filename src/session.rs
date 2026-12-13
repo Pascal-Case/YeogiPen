@@ -391,6 +391,7 @@ impl Session {
                 return self.paint_bar();
             }
             if self.board.dragging() {
+                self.board.constrain(key_down(VK_SHIFT));
                 unsafe {
                     SetCapture(self.ink);
                 }
@@ -838,6 +839,10 @@ impl Session {
                             let _ = KillTimer(Some(self.ink), LASER_TIMER);
                         }
                     }
+                    self.paint_layer()?;
+                }
+                WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT.0 && self.board.dragging() => {
+                    self.board.constrain(kind == WM_KEYDOWN);
                     self.paint_layer()?;
                 }
                 WM_KEYDOWN if self.tool != Tool::Cursor || self.bar_drag.is_some() => {
