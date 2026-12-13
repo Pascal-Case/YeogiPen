@@ -31,6 +31,7 @@ pub struct Session {
     editor: Option<Editor>,
     flashes: Vec<Flash>,
     laser: LaserTrail,
+    spotlight: Option<Spotlight>,
     tool: Tool,
     color: usize,
     heavy: bool,
@@ -52,6 +53,12 @@ const FRAME_TIME: Duration = Duration::from_millis(16);
 struct BarDrag {
     offset: Pt,
     moving: bool,
+}
+
+struct Spotlight {
+    center: Pt,
+    radius: f32,
+    rectangular: bool,
 }
 
 struct Flash {
@@ -138,6 +145,7 @@ impl Session {
             editor: None,
             flashes: vec![],
             laser: LaserTrail::default(),
+            spotlight: None,
             tool,
             color: 0,
             heavy: false,
@@ -226,6 +234,13 @@ impl Session {
                 }
                 self.laser
                     .paint(g, now, self.monitor.scale, COLORS[self.color]);
+                if let Some(spot) = &self.spotlight {
+                    g.spotlight(
+                        spot.center,
+                        spot.radius * self.monitor.scale,
+                        spot.rectangular,
+                    )?;
+                }
                 Ok(())
             },
         )
@@ -279,6 +294,9 @@ impl Session {
         Ok(())
     }
     fn cancel_drag(&mut self) -> Result<()> {
+        if self.spotlight.take().is_some() {
+            self.paint_layer()?;
+        }
         if self.laser.head.is_some() {
             self.stop_laser();
             self.paint_layer()?;
@@ -422,6 +440,46 @@ impl Session {
         unsafe {
             let _ = KillTimer(Some(self.ink), LASER_TIMER);
         }
+    }
+    fn toggle_spotlight(&mut self) -> Result<()> {
+        if self.spotlight.take().is_none() {
+            self.cancel_drag()?;
+            let cursor = mouse()?;
+            let origin = self.monitor.origin;
+            let size = self.monitor.size;
+            let center = Pt::new(
+                (cursor.x - origin.x).clamp(0, size.cx - 1) as f32,
+                (cursor.y - origin.y).clamp(0, size.cy - 1) as f32,
+            );
+            self.spotlight = Some(Spotlight {
+                center,
+                radius: 112.,
+                rectangular: false,
+            });
+        }
+        self.paint_layer()
+    }
+    fn spotlight_input(&mut self, msg: &MSG, p: Pt) -> Result<bool> {
+        let Some(spot) = self.spotlight.as_mut() else {
+            return Ok(false);
+        };
+        match msg.message {
+            WM_MOUSEMOVE if p == spot.center => return Ok(true),
+            WM_MOUSEMOVE => spot.center = p,
+            WM_RBUTTONDOWN => spot.rectangular = !spot.rectangular,
+            WM_MOUSEWHEEL => {
+                let steps = (msg.wParam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                spot.radius = (spot.radius + steps * 16.).clamp(32., 480.);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => return Ok(true),
+            WM_KEYDOWN if msg.wParam.0 == VK_ESCAPE.0 as usize => {
+                self.toggle_spotlight()?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+        self.paint_layer()?;
+        Ok(true)
     }
     fn point_laser(&mut self, p: Pt) -> Result<()> {
         if self.laser.head.is_none() {
@@ -666,6 +724,7 @@ impl Session {
             match key as u8 {
                 b'\t' if self.normal => Collapse,
                 b'V' => ToolBtn(Tool::Cursor),
+                b'S' if self.normal => return self.toggle_spotlight(),
                 b'L' => ToolBtn(Tool::Laser),
                 b'P' => ToolBtn(Tool::Pen),
                 b'H' => ToolBtn(Tool::Marker),
@@ -800,6 +859,9 @@ impl Session {
                 _ => return Ok(false),
             }
         } else if hwnd == self.ink {
+            if self.spotlight.is_some() && self.spotlight_input(msg, p)? {
+                return Ok(true);
+            }
             if self.selection.is_some() && self.selection_input(msg, p)? {
                 return Ok(true);
             }
@@ -922,6 +984,41 @@ mod tests {
             },
             scale,
         }
+    }
+
+    #[test]
+    fn spotlight_changes_shape_and_radius_without_changing_history() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestSpotInk"), None)?;
+        let bar = window(w!("YeogiPen.TestSpotBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Pen, monitor(-900, 0, 900, 600, 1.25))?;
+        s.spotlight = Some(Spotlight {
+            center: Pt::new(0., 0.),
+            radius: 80.,
+            rectangular: false,
+        });
+        let center = Pt::new(300., 200.);
+        let mut m = MSG {
+            message: WM_MOUSEMOVE,
+            ..Default::default()
+        };
+        s.spotlight_input(&m, center)?;
+        let alpha =
+            |s: &Session, x: usize, y: usize| s.layer.bitmap.pixels()[(y * 900 + x) * 4 + 3];
+        assert!(alpha(&s, 300, 200) < 3 && alpha(&s, 20, 20) > 120);
+        assert!(alpha(&s, 300, 280) < 3);
+        m.message = WM_RBUTTONDOWN;
+        s.spotlight_input(&m, center)?;
+        assert!(alpha(&s, 300, 280) > 120);
+        m.message = WM_MOUSEWHEEL;
+        m.wParam = WPARAM(120 << 16);
+        s.spotlight_input(&m, center)?;
+        assert_eq!(s.spotlight.as_ref().unwrap().radius, 96.);
+        s.toggle_spotlight()?;
+        assert!(s.spotlight.is_none() && !s.board.can_undo());
+        assert!(alpha(&s, 20, 20) < 3);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
     }
 
     #[test]
