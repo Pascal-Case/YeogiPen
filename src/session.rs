@@ -2,7 +2,7 @@ use crate::{
     board::{Board, COLORS, Element, Pt, Tool},
     capture::{self, Destination, Picture},
     native::*,
-    render::Surface,
+    render::{Surface, Zoom},
     toolbar::{Button, Toolbar},
 };
 use std::{
@@ -25,6 +25,7 @@ pub struct Session {
     toolbar: Toolbar,
     bar_drag: Option<BarDrag>,
     selection: Option<capture::Selection>,
+    zoom: Option<Zoom>,
     copied: bool,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
@@ -131,6 +132,7 @@ impl Session {
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
             bar_drag: None,
             selection: None,
+            zoom: None,
             copied: false,
             monitor,
             board: Board::default(),
@@ -202,6 +204,10 @@ impl Session {
             self.monitor.origin,
             self.tool != Tool::Cursor,
             |g| {
+                if let Some(zoom) = &self.zoom {
+                    zoom.paint(g);
+                    return Ok(());
+                }
                 for item in self.board.items.iter().chain(&self.board.preview) {
                     g.element(item, 1.)?;
                 }
@@ -325,6 +331,7 @@ impl Session {
     }
     pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
         self.hidden = false;
+        self.zoom = None;
         self.commit_text()?;
         self.cancel_drag()?;
         self.switch_monitor(monitor)?;
@@ -553,7 +560,10 @@ impl Session {
             } else {
                 picture
             };
-            if destination == Destination::Clipboard {
+            if destination == Destination::Zoom {
+                self.zoom = Some(picture.zoom(&self.layer)?);
+                self.paint_layer()?;
+            } else if destination == Destination::Clipboard {
                 picture.copy_to_clipboard(self.ink)?;
                 self.copied = unsafe { SetTimer(Some(self.ink), COPY_NOTICE, 1300, None) } != 0;
                 self.paint_layer()?;
@@ -567,12 +577,15 @@ impl Session {
         if let Err(e) = outcome {
             let message = if destination == Destination::Clipboard {
                 "클립보드에 복사할 수 없습니다. 잠시 후 다시 시도하세요."
+            } else if destination == Destination::Zoom {
+                self.zoom = None;
+                "선택 영역을 확대하지 못했습니다."
             } else {
                 "화면 캡처를 완료하지 못했습니다."
             };
             alert(&format!("{message}\n{e}"));
         }
-        show(self.bar, self.normal);
+        show(self.bar, self.normal && self.zoom.is_none());
         if self.tool == Tool::Cursor {
             self.return_to_desktop()?;
         } else {
@@ -668,6 +681,7 @@ impl Session {
                 b'V' => ToolBtn(Tool::Cursor),
                 b'L' => ToolBtn(Tool::Laser),
                 b'P' => ToolBtn(Tool::Pen),
+                b'Z' if self.normal => return self.start_selection(Destination::Zoom),
                 b'H' => ToolBtn(Tool::Marker),
                 b'A' => ToolBtn(Tool::Arrow),
                 b'R' => ToolBtn(Tool::Rect),
@@ -685,6 +699,16 @@ impl Session {
             }
         };
         self.action(btn, Pt::default())
+    }
+    fn zoom_wheel(&mut self, msg: &MSG) -> Result<()> {
+        if let Some(zoom) = &mut self.zoom {
+            let origin = self.monitor.origin;
+            let anchor = position(msg.lParam) - Pt::new(origin.x as f32, origin.y as f32);
+            let steps = (msg.wParam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+            zoom.wheel(steps, anchor);
+            self.paint_layer()?;
+        }
+        Ok(())
     }
     fn end_bar_drag(&mut self, drop_at: Option<POINT>) -> Result<()> {
         let Some(drag) = self.bar_drag.take() else {
@@ -801,6 +825,15 @@ impl Session {
             }
         } else if hwnd == self.ink {
             if self.selection.is_some() && self.selection_input(msg, p)? {
+                return Ok(true);
+            }
+            if self.zoom.is_some() && kind != WM_TIMER {
+                match kind {
+                    WM_MOUSEWHEEL => self.zoom_wheel(msg)?,
+                    WM_KEYDOWN if key == VK_ESCAPE.0 => self.select(self.tool)?,
+                    WM_KEYDOWN | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN => {}
+                    _ => return Ok(false),
+                }
                 return Ok(true);
             }
             match kind {
@@ -974,6 +1007,42 @@ mod tests {
             assert!(s.flashes.is_empty() && !s.finished && !s.board.can_undo());
             assert_eq!(s.tool, Tool::Quick);
         }
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_zoom_fits_the_selection_and_keeps_the_wheel_anchor() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestZoomInk"), None)?;
+        let bar = window(w!("YeogiPen.TestZoomBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Marker, monitor(-900, -50, 900, 600, 1.5))?;
+        let p = Pt::new(180., 120.);
+        s.board.begin(Tool::Pen, p, 0, 4., 1.);
+        s.board.finish(p);
+        let mut rgb = [255, 0, 0].repeat(30 * 10);
+        s.zoom = Some(Zoom::new(&s.layer, SIZE { cx: 30, cy: 10 }, &rgb)?);
+        rgb.fill(0);
+        s.paint_layer()?;
+        let pixels = s.layer.bitmap.pixels();
+        let center = (300 * 900 + 450) * 4;
+        assert_eq!(&pixels[center..center + 4], &[0, 0, 255, 255]);
+        assert_ne!(&pixels[0..4], &[0, 0, 255, 255]);
+        let mut m = MSG {
+            hwnd: ink,
+            message: WM_MOUSEWHEEL,
+            wParam: WPARAM(120 << 16),
+            lParam: LPARAM((250 << 16) | (-600_i16 as u16 as isize)),
+            ..Default::default()
+        };
+        s.process(&m)?;
+        let zoom = s.zoom.as_ref().unwrap();
+        assert!((zoom.origin.X + 60.).abs() < 0.01 && (zoom.factor - 1.2).abs() < 0.01);
+        m.message = WM_KEYDOWN;
+        m.wParam = WPARAM(VK_ESCAPE.0 as usize);
+        s.process(&m)?;
+        assert!(s.zoom.is_none() && !s.finished && s.board.can_undo());
+        assert_eq!(s.tool, Tool::Marker);
+        drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
     }

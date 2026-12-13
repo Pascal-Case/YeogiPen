@@ -123,6 +123,84 @@ impl Drop for Bitmap {
     }
 }
 
+// The selected pixels live on the render target only while the frozen view is active.
+pub struct Zoom {
+    image: ID2D1Bitmap,
+    size: Pt,
+    viewport: Pt,
+    pub origin: Pt,
+    pub factor: f32,
+}
+
+impl Zoom {
+    pub fn new(surface: &Surface, size: SIZE, rgb: &[u8]) -> Result<Self> {
+        let (width, height) = (size.cx as u32, size.cy as u32);
+        if width == 0 || height == 0 || rgb.len() != width as usize * height as usize * 3 {
+            return Err(Error::new(E_INVALIDARG, "확대할 영역의 크기를 확인하세요."));
+        }
+        let pixels: Vec<[u8; 4]> = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| [b, g, r, 255])
+            .collect();
+        let image = unsafe {
+            surface.target.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pixels.as_ptr().cast()),
+                width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )?
+        };
+        let screen = surface.bitmap.size;
+        let viewport = Pt::new(screen.cx as f32, screen.cy as f32);
+        let source = Pt::new(width as f32, height as f32);
+        let size = source * (viewport.X / source.X).min(viewport.Y / source.Y);
+        Ok(Self {
+            image,
+            size,
+            viewport,
+            origin: (viewport - size) * 0.5,
+            factor: 1.,
+        })
+    }
+    pub fn wheel(&mut self, steps: f32, anchor: Pt) {
+        let new_factor = (self.factor * 1.2_f32.powf(steps)).clamp(1., 8.);
+        let desired = anchor - (anchor - self.origin) * (new_factor / self.factor);
+        self.factor = new_factor;
+        let gap = self.viewport - self.size * self.factor;
+        let bounded = |value: f32, gap: f32| {
+            if gap >= 0. {
+                gap * 0.5
+            } else {
+                value.clamp(gap, 0.)
+            }
+        };
+        self.origin = Pt::new(bounded(desired.X, gap.X), bounded(desired.Y, gap.Y));
+    }
+    pub fn paint(&self, surface: &Surface) {
+        let size = self.size * self.factor;
+        let area = rect(self.origin.X, self.origin.Y, size.X, size.Y);
+        unsafe {
+            surface.target.Clear(Some(&rgba(0x101a29, 1.)));
+            surface.target.DrawBitmap(
+                &self.image,
+                Some(&area),
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+}
+
 pub struct Surface {
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,

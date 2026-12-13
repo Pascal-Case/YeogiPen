@@ -33,6 +33,7 @@ pub enum Destination {
     #[default]
     Png,
     Clipboard,
+    Zoom,
 }
 
 // Client coordinates are physical pixels on this per-monitor DPI aware window.
@@ -91,6 +92,7 @@ impl Selection {
             let hint = match self.destination {
                 Destination::Png => "저장할 영역을 드래그하세요  ·  Esc 취소",
                 Destination::Clipboard => "복사할 영역을 드래그하세요  ·  Esc 취소",
+                Destination::Zoom => "확대할 영역을 드래그하세요  ·  Esc 취소",
             };
             g.label(hint, 14. * scale, p)?;
         }
@@ -120,6 +122,10 @@ fn compose(background: &[u8], ink: &[u8]) -> Vec<u8> {
 }
 
 impl Picture {
+    pub fn zoom(&self, surface: &Surface) -> Result<crate::render::Zoom> {
+        crate::render::Zoom::new(surface, self.size, &self.rgb)
+    }
+
     // CF_DIB uses a 40-byte BITMAPINFOHEADER followed by bottom-up, DWORD-aligned BGR rows.
     fn dib(&self) -> Vec<u8> {
         let width = self.size.cx as usize * 3;
