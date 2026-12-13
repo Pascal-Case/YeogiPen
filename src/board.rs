@@ -7,6 +7,7 @@ pub const COLORS: [u32; 3] = [0xff514b, 0x3495ff, 0xffcd32];
 pub enum Tool {
     Cursor,
     Quick,
+    Laser,
     Pen,
     Marker,
     Arrow,
@@ -159,7 +160,7 @@ impl Board {
                 }
             }
             Tool::Eraser => (),
-            Tool::Cursor | Tool::Text => return,
+            Tool::Cursor | Tool::Laser | Tool::Text => return,
             _ => {
                 self.preview = Some(Element {
                     shape: match tool {

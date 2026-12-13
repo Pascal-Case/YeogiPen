@@ -55,7 +55,7 @@ impl Button {
         match self {
             Grip => "다른 모니터로 끌어 이동",
             ToolBtn(Cursor) => "커서  V  ·  원래 화면 조작",
-            ToolBtn(Quick) => "한 번 짚기  ·  3초 후 사라짐  ·  V 커서",
+            ToolBtn(Quick | Laser) => "한 번 짚기  ·  우클릭 또는 L 레이저 포인터",
             ToolBtn(Pen) => "펜  P",
             ToolBtn(Marker) => "형광펜  H",
             ToolBtn(Arrow) => "화살표  A",
@@ -219,7 +219,7 @@ impl Toolbar {
             for b in ORDER {
                 let x = b.center() * s;
                 let pos = Pt::new(x, ROW * s);
-                let active = b == ToolBtn(tool);
+                let active = b == ToolBtn(tool) || (b == ToolBtn(Quick) && tool == Laser);
                 let dim = match b {
                     Undo => !board.can_undo(),
                     Redo => !board.can_redo(),
@@ -244,6 +244,14 @@ impl Toolbar {
                 g.color(if active { MINT } else { FG }, if dim { 0.34 } else { 1. });
                 match b {
                     Quit => g.label("앱 종료", 14. * s, pos)?,
+                    ToolBtn(Quick) if tool == Laser => {
+                        g.color(COLORS[color], 0.4);
+                        g.disk(pos, 11. * s);
+                        g.color(COLORS[color], 1.);
+                        g.disk(pos, 6. * s);
+                        g.color(0xffffff, 1.);
+                        g.disk(pos, 2.5 * s);
+                    }
                     Grip => {
                         g.color(0x91a4bc, 1.);
                         for u in [-3., 3.] {
