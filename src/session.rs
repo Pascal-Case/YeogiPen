@@ -34,7 +34,7 @@ pub struct Session {
     bar_drag: Option<BarDrag>,
     selection: Option<capture::Selection>,
     zoom: Option<ZoomSession>,
-    copied: bool,
+    capture_notice: Option<String>,
     help_open: bool,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
@@ -57,7 +57,7 @@ const LASER_TIMER: usize = 3;
 const TRAIL_TIME: Duration = Duration::from_millis(220);
 const RESTACK: usize = 2;
 const SPACE_TIMER: usize = 5;
-const COPY_NOTICE: usize = 4;
+const CAPTURE_NOTICE: usize = 4;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
 const FRAME_TIME: Duration = Duration::from_millis(16);
@@ -151,6 +151,16 @@ fn position(l: LPARAM) -> Pt {
     Pt::new(l.0 as i16 as f32, (l.0 >> 16) as i16 as f32)
 }
 
+fn capture_shortcut(key: u16, shift: bool) -> Option<Button> {
+    match (VIRTUAL_KEY(key), shift) {
+        (VK_S, false) => Some(Button::Capture),
+        (VK_C, false) => Some(Button::Copy),
+        (VK_S, true) => Some(Button::SaveArea),
+        (VK_C, true) => Some(Button::CopyArea),
+        _ => None,
+    }
+}
+
 impl Session {
     fn new(ink: HWND, bar: HWND, tool: Tool, monitor: Monitor) -> Result<Self> {
         Ok(Self {
@@ -172,7 +182,7 @@ impl Session {
             bar_drag: None,
             selection: None,
             zoom: None,
-            copied: false,
+            capture_notice: None,
             help_open: false,
             monitor,
             board: Board::default(),
@@ -318,17 +328,18 @@ impl Session {
                 if self.help_open {
                     return crate::help::paint(g, self.monitor.scale);
                 }
-                if self.copied {
+                if let Some(message) = &self.capture_notice {
                     let s = self.monitor.scale;
                     let x = self.monitor.size.cx as f32 / 2.;
+                    let width = g.measure(message, 14. * s, 1000.)?.X + 48. * s;
                     g.color(0x101a29, 0.97);
                     g.box_area(
-                        crate::render::rect(x - 116. * s, 30. * s, 232. * s, 38. * s),
+                        crate::render::rect(x - width / 2., 30. * s, width, 38. * s),
                         8. * s,
                         0.,
                     );
                     g.color(0x82f2d0, 1.);
-                    g.label("클립보드에 복사했습니다", 14. * s, Pt::new(x, 49. * s))?;
+                    g.label(message, 14. * s, Pt::new(x, 49. * s))?;
                 }
                 self.laser
                     .paint(g, now, self.monitor.scale, COLORS[self.color]);
@@ -758,7 +769,7 @@ impl Session {
         }
         self.cancel_drag()?;
         self.toolbar.hover = None;
-        self.copied = false;
+        self.capture_notice = None;
         self.selection = Some(capture::Selection {
             destination,
             drag: None,
@@ -818,6 +829,13 @@ impl Session {
         }
         Ok(true)
     }
+    fn notify_capture(&mut self, message: String) -> Result<()> {
+        if unsafe { SetTimer(Some(self.ink), CAPTURE_NOTICE, 1600, None) } != 0 {
+            self.capture_notice = Some(message);
+            self.paint_layer()?;
+        }
+        Ok(())
+    }
     fn capture(&mut self, region: Option<RECT>, destination: Destination) -> Result<()> {
         self.toolbar.hover = None;
         show(self.bar, false);
@@ -829,7 +847,7 @@ impl Session {
             show(self.ink, true);
             result
         };
-        let mut saved = false;
+        let mut show_saved_menu = false;
         let outcome = (|| {
             let picture = picture?;
             let picture = if let Some(area) = region {
@@ -842,13 +860,14 @@ impl Session {
                 self.paint_layer()?;
             } else if destination == Destination::Clipboard {
                 picture.copy_to_clipboard(self.ink)?;
-                self.copied = unsafe { SetTimer(Some(self.ink), COPY_NOTICE, 1300, None) } != 0;
-                self.paint_layer()?;
-            } else if let Some(path) = self.storage.choose_path(self.ink)? {
-                picture
-                    .save(&path)
-                    .map_err(|e| Error::new(E_FAIL, format!("PNG를 저장할 수 없습니다.\n{e}")))?;
-                saved = true;
+                self.notify_capture("클립보드에 복사했습니다".into())?;
+            } else if let Some(path) = self.storage.save_png(self.ink, &picture)? {
+                if self.storage.quick_save {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.notify_capture(format!("저장 완료  ·  {name}"))?;
+                } else {
+                    show_saved_menu = true;
+                }
                 if let Err(e) = self.storage.remember(path, true) {
                     alert(&format!(
                         "PNG는 저장했지만 위치를 기억하지 못했습니다.\n{e}"
@@ -875,7 +894,7 @@ impl Session {
             activate(self.ink)
         }
         self.paint_bar()?;
-        if saved && self.normal {
+        if show_saved_menu && self.normal {
             self.open_popup(Page::Saved)?;
         }
         Ok(())
@@ -888,6 +907,15 @@ impl Session {
                 return self.close_popup();
             }
             return self.open_popup(page);
+        }
+        if btn == QuickSave {
+            if let Err(err) = self.storage.toggle_quick_save() {
+                alert(&format!("바로 저장 설정을 변경하지 못했습니다.\n{err}"));
+            }
+            if let Some(panel) = &self.popup {
+                panel.paint(&self.view())?;
+            }
+            return Ok(());
         }
         self.close_popup()?;
         match btn {
@@ -935,8 +963,8 @@ impl Session {
         }
         self.cancel_drag()?;
         match btn {
-            Menu(_) | Close | Help | Spotlight | LeaveSpot | SpotShape | SpotSize(_)
-            | ZoomBy(_) | LeaveZoom => unreachable!(),
+            Menu(_) | Close | Help | QuickSave | Spotlight | LeaveSpot | SpotShape
+            | SpotSize(_) | ZoomBy(_) | LeaveZoom => unreachable!(),
             ToolBtn(tool) | Fixed(tool) => {
                 if tool != Tool::Cursor {
                     self.fixed = matches!(btn, Fixed(_));
@@ -1014,7 +1042,7 @@ impl Session {
                 self.clear_flashes();
             }
             Capture | Copy => {
-                self.copied = false;
+                self.capture_notice = None;
                 self.paint_layer()?;
                 return self.capture(
                     None,
@@ -1104,10 +1132,6 @@ impl Session {
                 b'Z' if key_down(VK_SHIFT) => Redo,
                 b'Z' => Undo,
                 b'Y' => Redo,
-                b'S' if key_down(VK_SHIFT) => SaveArea,
-                b'C' if key_down(VK_SHIFT) => CopyArea,
-                b'C' => Copy,
-                b'S' => Capture,
                 _ => return Ok(()),
             }
         } else {
@@ -1298,6 +1322,34 @@ impl Session {
                 return Ok(true);
             }
         }
+        // Resolve the chord before a modifier can dismiss a menu or the focus
+        // returns to the app underneath. Never take Ctrl+C from a text editor.
+        let camera = self.popup.as_ref().is_some_and(|p| p.page == Page::Camera);
+        let ours = hwnd == self.ink
+            || hwnd == self.bar
+            || self.popup.as_ref().is_some_and(|p| p.hwnd == hwnd);
+        if kind == WM_KEYDOWN
+            && ours
+            && !self.help_open
+            && self.editor.is_none()
+            && self.selection.is_none()
+            && self.bar_drag.is_none()
+            && !self.board.dragging()
+        {
+            if self.popup.is_some() && matches!(VIRTUAL_KEY(key), VK_CONTROL | VK_SHIFT) {
+                return Ok(true);
+            }
+            if (camera || self.tool != Tool::Cursor)
+                && key_down(VK_CONTROL)
+                && !key_down(VK_MENU)
+                && let Some(command) = capture_shortcut(key, key_down(VK_SHIFT))
+            {
+                if msg.lParam.0 & (1 << 30) == 0 {
+                    self.action(command, Pt::default())?;
+                }
+                return Ok(true);
+            }
+        }
         if let Some(panel) = &mut self.popup {
             if hwnd == panel.hwnd {
                 let hit = panel.hit(position(msg.lParam));
@@ -1330,12 +1382,6 @@ impl Session {
                             return Ok(true);
                         }
                         if self.tool == Tool::Cursor {
-                            if panel.page == Page::Camera
-                                && key_down(VK_CONTROL)
-                                && matches!(key, 67 | 83)
-                            {
-                                self.key(key)?;
-                            }
                             return Ok(true);
                         }
                         self.close_popup()?;
@@ -1426,11 +1472,11 @@ impl Session {
                 }
                 WM_TIMER if msg.wParam.0 == FADE_TIMER => self.update_flashes()?,
                 WM_TIMER if msg.wParam.0 == RESTACK => self.restack()?,
-                WM_TIMER if msg.wParam.0 == COPY_NOTICE => {
+                WM_TIMER if msg.wParam.0 == CAPTURE_NOTICE => {
                     unsafe {
-                        let _ = KillTimer(Some(self.ink), COPY_NOTICE);
+                        let _ = KillTimer(Some(self.ink), CAPTURE_NOTICE);
                     }
-                    self.copied = false;
+                    self.capture_notice = None;
                     self.paint_layer()?;
                 }
                 CAPTURE_LOST if self.board.dragging() && unsafe { GetCapture() } != hwnd => {
@@ -1453,7 +1499,7 @@ impl Drop for Session {
         let _ = self.cancel_drag();
         self.clear_flashes();
         unsafe {
-            let _ = KillTimer(Some(self.ink), COPY_NOTICE);
+            let _ = KillTimer(Some(self.ink), CAPTURE_NOTICE);
             let _ = KillTimer(Some(self.ink), RESTACK);
             let restore = GetForegroundWindow() == self.ink;
             show(self.bar, false);
@@ -1591,6 +1637,161 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn capture_shortcuts_match_the_four_camera_buttons() {
+        for (key, shift, button) in [
+            (VK_S, false, Button::Capture),
+            (VK_C, false, Button::Copy),
+            (VK_S, true, Button::SaveArea),
+            (VK_C, true, Button::CopyArea),
+        ] {
+            assert_eq!(capture_shortcut(key.0, shift), Some(button));
+        }
+        assert_eq!(capture_shortcut(VK_Z.0, false), None);
+    }
+
+    #[test]
+    fn region_shortcuts_work_directly_or_with_the_camera_open() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestCaptureShortcutInk"), None)?;
+        let bar = window(w!("YeogiPen.TestCaptureShortcutBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Pen, monitor(-1600, 0, 1000, 720, 1.))?;
+        let mut original = [0; 256];
+        unsafe { GetKeyboardState(&mut original)? };
+        // Only change the test thread's input state. Never inject desktop keystrokes.
+        let test = (|| -> Result<()> {
+            for tool in [Tool::Pen, Tool::Cursor] {
+                s.select(tool)?;
+                for (key, destination) in [(VK_S, Destination::Png), (VK_C, Destination::Clipboard)]
+                {
+                    for target in 0..4 {
+                        let open = target != 0;
+                        if open {
+                            s.open_popup(Page::Camera)?;
+                        }
+                        let hwnd = match target {
+                            2 => bar,
+                            3 => s.popup.as_ref().unwrap().hwnd,
+                            _ => ink,
+                        };
+                        let mut keys = [0; 256];
+                        for k in [VK_CONTROL, VK_SHIFT, key] {
+                            keys[k.0 as usize] = 0x80;
+                            unsafe { SetKeyboardState(&keys)? };
+                            let msg = MSG {
+                                hwnd,
+                                message: WM_KEYDOWN,
+                                wParam: WPARAM(k.0 as usize),
+                                ..Default::default()
+                            };
+                            let handled = s.process(&msg)?;
+                            if !open && tool == Tool::Cursor {
+                                assert!(!handled && s.selection.is_none());
+                                continue;
+                            }
+                            assert!(handled);
+                            if k != key {
+                                assert_eq!(s.popup.is_some(), open, "modifier changed the menu");
+                            }
+                        }
+                        if !open && tool == Tool::Cursor {
+                            continue;
+                        }
+                        assert!(s.popup.is_none());
+                        assert_eq!(
+                            s.pointer_tool(),
+                            if key == VK_S {
+                                Button::Capture
+                            } else {
+                                Button::CopyArea
+                            }
+                        );
+                        assert!(
+                            s.selection
+                                .as_ref()
+                                .is_some_and(|sel| sel.destination == destination)
+                        );
+                        s.end_selection(None)?;
+                        assert_eq!(s.tool, tool);
+                        assert_eq!(s.pointer_tool(), Button::ToolBtn(tool));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        unsafe { SetKeyboardState(&original)? };
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        test
+    }
+
+    #[test]
+    fn quick_save_uses_the_selected_folder_for_screen_and_region() -> Result<()> {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("yeogipen-save-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("capture.txt");
+        let folder = root.join("강의 화면");
+        // Old settings, before the checkbox was added. Use a frozen test image only.
+        fs::write(&config, format!("{}\n", folder.display())).unwrap();
+        let ink = window(w!("YeogiPen.TestSaveInk"), None)?;
+        let bar = window(w!("YeogiPen.TestSaveBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Pen, monitor(-1600, 0, 900, 600, 1.))?;
+        s.storage = capture::Storage::read(Some(config.clone()));
+        assert!(!s.storage.quick_save);
+        s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[42; 18])?);
+        s.open_popup(Page::Camera)?;
+        let popup = s.popup.as_ref().unwrap().hwnd;
+        assert!(s.process(&MSG {
+            hwnd: popup,
+            message: WM_LBUTTONDOWN,
+            lParam: LPARAM(31 | (292 << 16)),
+            ..Default::default()
+        })?);
+        assert_eq!(s.popup.as_ref().unwrap().hwnd, popup);
+        assert!(s.storage.quick_save && !folder.exists());
+        s.storage = capture::Storage::read(Some(config.clone()));
+        assert!(s.storage.quick_save && s.storage.recent.is_none());
+        s.action(Button::Capture, Pt::default())?;
+        let full = s.storage.recent.clone().unwrap();
+        assert!(s.popup.is_none() && s.capture_notice.is_some());
+        s.action(Button::SaveArea, Pt::default())?;
+        assert!(s.capture_notice.is_none());
+        s.end_selection(Some(RECT {
+            left: 11,
+            top: 20,
+            right: 61,
+            bottom: 50,
+        }))?;
+        let area = s.storage.recent.clone().unwrap();
+        assert_ne!(full, area);
+        assert!(s.popup.is_none() && s.capture_notice.is_some());
+        for (path, dimensions) in [(&full, (900, 600)), (&area, (50, 30))] {
+            assert_eq!(path.parent(), Some(folder.as_path()));
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("여기펜_")
+            );
+            let image = png::Decoder::new(std::io::Cursor::new(fs::read(path).unwrap()))
+                .read_info()
+                .unwrap();
+            assert_eq!((image.info().width, image.info().height), dimensions);
+        }
+        s.open_popup(Page::Camera)?;
+        s.action(Button::QuickSave, Pt::default())?;
+        let restored = capture::Storage::read(Some(config.clone()));
+        assert!(!restored.quick_save);
+        assert_eq!(restored.recent.as_ref(), Some(&area));
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        for path in [full, area, config] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(folder).unwrap();
+        fs::remove_dir(root).unwrap();
+        Ok(())
+    }
     #[test]
     fn camera_opens_without_saving_and_can_cancel_region_from_pause() -> Result<()> {
         let ink = window(w!("YeogiPen.TestCameraInk"), None)?;
@@ -1819,7 +2020,7 @@ mod tests {
         assert!(s.selection.is_none());
         s.start_selection(Destination::Clipboard)?;
         assert!(s.process(&msg)?);
-        assert!(!s.copied);
+        assert!(s.capture_notice.is_none());
         assert!(s.selection.is_none() && !s.finished && s.board.can_undo());
         assert_eq!(s.board.items.len(), 1);
         assert_eq!(s.tool, Tool::Marker);

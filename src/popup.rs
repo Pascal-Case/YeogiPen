@@ -28,7 +28,7 @@ fn choices(page: Page, mode: Mode, recent: bool) -> Vec<Button> {
         Words => vec![ToolBtn(Text), ToolBtn(Number), ResetNumber],
         Palette => vec![Color(0), Color(1), Color(2), Color(3), Color(4), Size],
         Camera => {
-            let mut v = vec![Folder, PickFolder];
+            let mut v = vec![QuickSave, Folder, PickFolder];
             if recent {
                 v.push(Reveal)
             }
@@ -102,7 +102,7 @@ pub struct View<'a> {
 fn rows(page: Page, mode: Mode, recent: bool) -> (Vec<Item>, f32) {
     let mut items = vec![Item::new(Close, 257., 6., 70., 36.)];
     let mut y = match page {
-        Page::Camera => 251.,
+        Page::Camera => 273.,
         Page::Saved => 90.,
         Page::Confirm => 85.,
         _ => 48.,
@@ -245,6 +245,8 @@ impl Popup {
             match self.page {
                 Page::Camera => {
                     let hint = match self.hover {
+                        Some(Capture) if view.storage.quick_save => "현재 화면 PNG 바로 저장",
+                        Some(SaveArea) if view.storage.quick_save => "선택 영역 PNG 바로 저장",
                         Some(b @ (Capture | Copy | SaveArea | CopyArea)) => b.caption().0,
                         _ => "도구 막대 제외 · 복사는 파일을 남기지 않습니다.",
                     };
@@ -253,10 +255,12 @@ impl Popup {
                     left("현재 화면", 18., 103., 14.)?;
                     left("선택 영역", 18., 163., 14.)?;
                     g.color(0x203146, 1.);
-                    g.box_area(rect(12. * s, 199. * s, 310. * s, 44. * s), 8. * s, 0.);
+                    g.box_area(rect(12. * s, 199. * s, 310. * s, 66. * s), 8. * s, 0.);
                     g.color(0xc3d1dd, 1.);
-                    left("저장 위치", 22., 221., 12.)?;
+                    left("저장 위치", 22., 219., 12.)?;
+                    left("기본 이름", 22., 245., 12.)?;
                     g.color(FG, 1.);
+                    g.label("여기펜_날짜_시분초.png", 13. * s, at(199., 245.))?;
                     let name = short(&view.storage.folder);
                     let label = if name == "여기펜"
                         && view
@@ -271,7 +275,7 @@ impl Popup {
                         name
                     };
                     let width = g.measure(&label, 13. * s, 1000.)?.X;
-                    g.label(&label, 13. * s * (210. * s / width).min(1.), at(199., 221.))?;
+                    g.label(&label, 13. * s * (210. * s / width).min(1.), at(199., 219.))?;
                 }
                 Page::Saved => {
                     if let Some(file) = &view.storage.recent {
@@ -341,6 +345,23 @@ impl Popup {
                     g.label("×  닫기", 14. * s, at(x, y))?;
                     continue;
                 }
+                if b == QuickSave {
+                    let checked = view.storage.quick_save;
+                    g.color(if checked { MINT } else { fg }, 1.);
+                    g.box_area(
+                        rect(22. * s, (y - 9.) * s, 18. * s, 18. * s),
+                        4. * s,
+                        if checked { 0. } else { 1.5 * s },
+                    );
+                    if checked {
+                        g.color(0x101a29, 1.);
+                        g.line(at(26., y), at(30., y + 4.), 2. * s);
+                        g.line(at(30., y + 4.), at(36., y - 4.), 2. * s);
+                        g.color(MINT, 1.);
+                    }
+                    left(name, 54., y, 14.)?;
+                    continue;
+                }
                 if capture {
                     icon(g, at(x, y - 9.), s, if b == Capture { SaveArea } else { b });
                     g.color(0xcbd9e8, 1.);
@@ -408,6 +429,9 @@ mod tests {
             (Pt::new(260., 100.), Copy),
             (Pt::new(170., 162.), SaveArea),
             (Pt::new(260., 162.), CopyArea),
+            (Pt::new(31., 292.), QuickSave),
+            (Pt::new(152., 292.), QuickSave),
+            (Pt::new(152., 333.), Folder),
         ] {
             assert_eq!(
                 items

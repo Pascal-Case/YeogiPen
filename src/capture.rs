@@ -239,26 +239,46 @@ impl Picture {
             rgb: compose(screen.pixels(), ink.pixels()),
         })
     }
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    fn encode(&self, file: fs::File) -> io::Result<()> {
+        let mut buf = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(&mut buf, self.size.cx as u32, self.size.cy as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut out = encoder.write_header()?;
+        out.write_image_data(&self.rgb)?;
+        out.finish()?;
+        buf.flush()
+    }
+    fn save(&self, path: &Path) -> io::Result<()> {
         // Keep an existing file intact until encoding and flushing have succeeded.
         let tmp = path.with_file_name(format!(".yeogipen-{}.tmp", std::process::id()));
         let file = fs::File::create_new(&tmp)?;
-        let result = (|| {
-            let mut buf = BufWriter::new(file);
-            let mut encoder = png::Encoder::new(&mut buf, self.size.cx as u32, self.size.cy as u32);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut out = encoder.write_header()?;
-            out.write_image_data(&self.rgb)?;
-            out.finish()?;
-            buf.flush()?;
-            drop(buf);
-            fs::rename(&tmp, path)
-        })();
+        let result = self.encode(file).and_then(|()| fs::rename(&tmp, path));
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
         result
+    }
+    fn save_new(&self, folder: &Path, stem: &str) -> io::Result<PathBuf> {
+        let mut path = folder.join(format!("{stem}.png"));
+        let mut n = 1u64;
+        loop {
+            // Claim the name atomically, including when two saves share a timestamp.
+            match fs::File::create_new(&path) {
+                Ok(file) => {
+                    if let Err(err) = self.encode(file) {
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                    path = folder.join(format!("{stem}_{n}.png"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -280,6 +300,7 @@ fn known(id: &windows::core::GUID) -> Option<PathBuf> {
 pub struct Storage {
     pub folder: PathBuf,
     pub recent: Option<PathBuf>,
+    pub quick_save: bool,
     config: Option<PathBuf>,
 }
 impl Storage {
@@ -287,7 +308,7 @@ impl Storage {
         let config = known(&FOLDERID_LocalAppData).map(|p| p.join("YeogiPen").join("capture.txt"));
         Self::read(config)
     }
-    fn read(config: Option<PathBuf>) -> Self {
+    pub(crate) fn read(config: Option<PathBuf>) -> Self {
         let saved = config
             .as_ref()
             .and_then(|p| fs::read_to_string(p).ok())
@@ -309,6 +330,7 @@ impl Storage {
         Self {
             folder,
             recent,
+            quick_save: lines.next() == Some("quick_save=1"),
             config,
         }
     }
@@ -321,12 +343,28 @@ impl Storage {
         } else {
             self.folder = path;
         }
+        self.persist()
+    }
+    pub fn toggle_quick_save(&mut self) -> io::Result<()> {
+        self.quick_save = !self.quick_save;
+        if let Err(e) = self.persist() {
+            self.quick_save = !self.quick_save;
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn persist(&self) -> io::Result<()> {
         if let Some(file) = &self.config {
             fs::create_dir_all(file.parent().unwrap())?;
             let recent = self.recent.as_deref().unwrap_or(Path::new(""));
             fs::write(
                 file,
-                format!("{}\n{}", self.folder.display(), recent.display()),
+                format!(
+                    "{}\n{}\nquick_save={}",
+                    self.folder.display(),
+                    recent.display(),
+                    u8::from(self.quick_save)
+                ),
             )?;
         }
         Ok(())
@@ -391,19 +429,28 @@ impl Storage {
         fs::create_dir_all(&self.folder)
             .map_err(|e| Error::new(E_FAIL, format!("저장 위치를 변경해 주세요.\n{e}")))
     }
-    pub fn choose_path(&self, owner: HWND) -> Result<Option<PathBuf>> {
+    pub fn save_png(&self, owner: HWND, picture: &Picture) -> Result<Option<PathBuf>> {
         self.prepare()?;
-        let folder = HSTRING::from(self.folder.as_os_str());
         let t = unsafe { GetLocalTime() };
-        let stamp = format!(
-            "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+        let stem = format!(
+            "여기펜_{:04}-{:02}-{:02}_{:02}{:02}{:02}",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
         );
+        let saved = if self.quick_save {
+            picture.save_new(&self.folder, &stem)
+        } else if let Some(path) = self.choose_path(owner, &stem)? {
+            picture.save(&path).map(|()| path)
+        } else {
+            return Ok(None);
+        };
+        saved
+            .map(Some)
+            .map_err(|e| Error::new(E_FAIL, format!("PNG를 저장할 수 없습니다.\n{e}")))
+    }
+    fn choose_path(&self, owner: HWND, stem: &str) -> Result<Option<PathBuf>> {
+        let folder = HSTRING::from(self.folder.as_os_str());
         let mut name = vec![0u16; 32768];
-        for (slot, c) in name
-            .iter_mut()
-            .zip(format!("여기펜_{stamp}.png").encode_utf16())
-        {
+        for (slot, c) in name.iter_mut().zip(format!("{stem}.png").encode_utf16()) {
             *slot = c;
         }
         let mut dialog = OPENFILENAMEW {
@@ -542,6 +589,7 @@ mod tests {
             config: Some(file.clone()),
             folder: temp.clone(),
             recent: None,
+            quick_save: false,
         };
         storage.remember(png.clone(), true)?;
         assert_eq!(
@@ -554,6 +602,37 @@ mod tests {
         assert_eq!(restored.folder, temp);
         assert_eq!(restored.recent, Some(png));
         Ok(())
+    }
+    #[test]
+    fn quick_save_preserves_existing_names_and_removes_failed_writes() -> io::Result<()> {
+        let folder = std::env::temp_dir().join(format!(
+            "여기펜-바로저장-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&folder)?;
+        let stem = "여기펜_2026-12-13_121314";
+        let original = folder.join(format!("{stem}.png"));
+        fs::write(&original, b"keep")?;
+        let mut shot = Picture {
+            size: SIZE { cx: 1, cy: 1 },
+            rgb: vec![1, 2, 3],
+        };
+        let second = shot.save_new(&folder, stem)?;
+        let third = shot.save_new(&folder, stem)?;
+        assert_eq!(second, folder.join(format!("{stem}_2.png")));
+        assert_eq!(third, folder.join(format!("{stem}_3.png")));
+        shot.rgb.clear();
+        assert!(shot.save_new(&folder, stem).is_err());
+        assert_eq!(fs::read(&original)?, b"keep");
+        assert_eq!(fs::read_dir(&folder)?.count(), 3);
+        for path in [original, second, third] {
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir(folder)
     }
     #[test]
     fn save_png_to_unicode_path_and_replace_only_on_success() {
