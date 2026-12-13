@@ -28,6 +28,7 @@ pub struct Session {
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
     flashes: Vec<Flash>,
+    laser: LaserTrail,
     tool: Tool,
     color: usize,
     heavy: bool,
@@ -37,6 +38,8 @@ pub struct Session {
 }
 
 const FADE_TIMER: usize = 1;
+const LASER_TIMER: usize = 3;
+const TRAIL_TIME: Duration = Duration::from_millis(220);
 const RESTACK: usize = 2;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
@@ -50,6 +53,51 @@ struct BarDrag {
 struct Flash {
     stroke: Element,
     expires: Instant,
+}
+
+#[derive(Default)]
+struct LaserTrail {
+    head: Option<Pt>,
+    tail: std::collections::VecDeque<(Pt, Instant)>,
+}
+
+impl LaserTrail {
+    fn move_to(&mut self, p: Pt, now: Instant) {
+        if let Some(old) = self.head.replace(p) {
+            if old == p {
+                return;
+            }
+            self.tail.push_back((old, now));
+        }
+    }
+    fn expire(&mut self, now: Instant) {
+        while self
+            .tail
+            .front()
+            .is_some_and(|(_, t)| now.duration_since(*t) >= TRAIL_TIME)
+        {
+            self.tail.pop_front();
+        }
+    }
+    fn paint(&self, g: &Surface, now: Instant, scale: f32, color: u32) {
+        let Some(p) = self.head else { return };
+        let mut next = p;
+        for &(point, time) in self.tail.iter().rev() {
+            let f =
+                (1. - now.duration_since(time).as_secs_f32() / TRAIL_TIME.as_secs_f32()).max(0.);
+            if f > 0. {
+                g.color(color, 0.72 * f);
+                g.line(point, next, scale * (1. + 5. * f));
+            }
+            next = point;
+        }
+        for (r, alpha) in [(16., 0.13), (11., 0.32), (6., 1.)] {
+            g.color(color, alpha);
+            g.disk(p, r * scale);
+        }
+        g.color(0xffffff, 1.);
+        g.disk(p, 2.7 * scale);
+    }
 }
 
 impl Flash {
@@ -83,6 +131,7 @@ impl Session {
             other_boards: HashMap::new(),
             editor: None,
             flashes: vec![],
+            laser: LaserTrail::default(),
             tool,
             color: 0,
             heavy: false,
@@ -137,6 +186,8 @@ impl Session {
                 for flash in &self.flashes {
                     g.element(&flash.stroke, flash.opacity(now))?;
                 }
+                self.laser
+                    .paint(g, now, self.monitor.scale, COLORS[self.color]);
                 Ok(())
             },
         )
@@ -190,6 +241,10 @@ impl Session {
         Ok(())
     }
     fn cancel_drag(&mut self) -> Result<()> {
+        if self.laser.head.is_some() {
+            self.stop_laser();
+            self.paint_layer()?;
+        }
         self.board.cancel();
         self.end_bar_drag(None)?;
         unsafe {
@@ -267,6 +322,9 @@ impl Session {
         pair[self.heavy as usize] * self.monitor.scale
     }
     fn begin(&mut self, point: Pt) -> Result<()> {
+        if self.tool == Tool::Laser {
+            return Ok(());
+        }
         if self.tool == Tool::Cursor {
             return Ok(());
         }
@@ -311,6 +369,43 @@ impl Session {
         }
         self.paint_layer()?;
         self.paint_bar()
+    }
+    fn stop_laser(&mut self) {
+        self.laser = LaserTrail::default();
+        unsafe {
+            let _ = KillTimer(Some(self.ink), LASER_TIMER);
+        }
+    }
+    fn point_laser(&mut self, p: Pt) -> Result<()> {
+        if self.laser.head.is_none() {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.ink,
+                ..Default::default()
+            };
+            unsafe {
+                TrackMouseEvent(&mut track)?;
+            }
+        }
+        let idle = self.laser.tail.is_empty();
+        self.laser.move_to(p, Instant::now());
+        if idle {
+            if !self.laser.tail.is_empty()
+                && unsafe {
+                    SetTimer(
+                        Some(self.ink),
+                        LASER_TIMER,
+                        FRAME_TIME.as_millis() as u32,
+                        None,
+                    )
+                } == 0
+            {
+                return Err(Error::from_thread());
+            }
+            self.paint_layer()?;
+        }
+        Ok(())
     }
     fn clear_flashes(&mut self) {
         self.flashes.clear();
@@ -443,6 +538,7 @@ impl Session {
             match key as u8 {
                 b'\t' if self.normal => Collapse,
                 b'V' => ToolBtn(Tool::Cursor),
+                b'L' => ToolBtn(Tool::Laser),
                 b'P' => ToolBtn(Tool::Pen),
                 b'H' => ToolBtn(Tool::Marker),
                 b'A' => ToolBtn(Tool::Arrow),
@@ -543,6 +639,9 @@ impl Session {
         let p = position(msg.lParam);
         if hwnd == self.bar {
             match kind {
+                WM_RBUTTONDOWN if self.toolbar.hit(p) == Some(Button::ToolBtn(Tool::Quick)) => {
+                    self.select(Tool::Laser)?;
+                }
                 WM_LBUTTONDOWN => {
                     if let Some(b) = self.toolbar.hit(p) {
                         self.action(b, p)?;
@@ -568,6 +667,20 @@ impl Session {
                     self.paint_layer()?;
                 }
                 WM_LBUTTONUP => self.release(p)?,
+                WM_MOUSEMOVE if self.tool == Tool::Laser => self.point_laser(p)?,
+                WM_MOUSELEAVE if self.tool == Tool::Laser => {
+                    self.stop_laser();
+                    self.paint_layer()?;
+                }
+                WM_TIMER if msg.wParam.0 == LASER_TIMER && self.laser.head.is_some() => {
+                    self.laser.expire(Instant::now());
+                    if self.laser.tail.is_empty() {
+                        unsafe {
+                            let _ = KillTimer(Some(self.ink), LASER_TIMER);
+                        }
+                    }
+                    self.paint_layer()?;
+                }
                 WM_KEYDOWN if self.tool != Tool::Cursor || self.bar_drag.is_some() => {
                     if msg.lParam.0 & (1 << 30) == 0 {
                         self.key(key)?;
@@ -624,6 +737,23 @@ mod tests {
             },
             scale,
         }
+    }
+
+    #[test]
+    fn laser_fades_to_a_steady_point_without_recording_ink() {
+        let mut trail = LaserTrail::default();
+        let t = Instant::now();
+        let p = Pt::new(25., 30.);
+        trail.move_to(Pt::default(), t);
+        trail.move_to(p, t);
+        trail.move_to(p, t);
+        assert_eq!(trail.tail.len(), 1);
+        trail.expire(t + TRAIL_TIME);
+        assert!(trail.tail.is_empty());
+        assert_eq!(trail.head, Some(p));
+        let mut board = Board::default();
+        board.begin(Tool::Laser, p, COLORS[0], 4., 1.);
+        assert!(!board.dragging() && !board.can_undo());
     }
 
     #[test]
