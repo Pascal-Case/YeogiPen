@@ -220,6 +220,12 @@ impl Surface {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let target = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                // Concurrent offscreen tests must also work without a hardware renderer.
+                r#type: if cfg!(test) {
+                    D2D1_RENDER_TARGET_TYPE_SOFTWARE
+                } else {
+                    D2D1_RENDER_TARGET_TYPE_DEFAULT
+                },
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
