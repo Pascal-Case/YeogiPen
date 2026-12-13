@@ -670,6 +670,7 @@ impl Session {
                 b'P' => ToolBtn(Tool::Pen),
                 b'H' => ToolBtn(Tool::Marker),
                 b'A' => ToolBtn(Tool::Arrow),
+                b'D' => ToolBtn(Tool::Line),
                 b'R' => ToolBtn(Tool::Rect),
                 b'O' => ToolBtn(Tool::Ellipse),
                 b'E' => ToolBtn(Tool::Eraser),
@@ -779,6 +780,10 @@ impl Session {
                 WM_RBUTTONDOWN => {
                     let tool = match self.toolbar.hit(p) {
                         Some(Button::ToolBtn(Tool::Quick)) => Some(Tool::Laser),
+                        Some(Button::ToolBtn(Tool::Arrow)) => shape_menu(
+                            self.ink,
+                            [("화살표  A", Tool::Arrow), ("직선  D", Tool::Line)],
+                        )?,
                         Some(Button::ToolBtn(Tool::Rect)) => shape_menu(
                             self.ink,
                             [("사각형  R", Tool::Rect), ("원형·타원  O", Tool::Ellipse)],
