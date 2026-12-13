@@ -1,6 +1,7 @@
 use crate::{
     board::{Board, COLORS, Pt, Tool},
-    render::{Surface, rect},
+    native::toolbar_icon,
+    render::{Bitmap, Surface, rect},
 };
 use Tool::*;
 use windows::{Win32::Foundation::*, core::Result};
@@ -15,11 +16,12 @@ pub enum Button {
     Redo,
     Clear,
     Capture,
-    Finish,
+    Collapse,
+    Quit,
 }
 use Button::*;
 
-const ORDER: [Button; 19] = [
+const ORDER: [Button; 20] = [
     Grip,
     ToolBtn(Cursor),
     ToolBtn(Quick),
@@ -38,11 +40,13 @@ const ORDER: [Button; 19] = [
     Redo,
     Clear,
     Capture,
-    Finish,
+    Collapse,
+    Quit,
 ];
-const GAP: f32 = 13.;
+const GAP: f32 = 11.;
 const ROW: f32 = 72.;
 const HEIGHT: f32 = 102.;
+const ICON_SIDE: f32 = 40.;
 const FG: u32 = 0xe8f0f9;
 const MINT: u32 = 0x82f2d0;
 
@@ -67,20 +71,22 @@ impl Button {
             Redo => "다시 실행  Ctrl+Y",
             Clear => "모두 지우기  Del",
             Capture => "이 화면과 필기 저장  Ctrl+S",
-            Finish => "필기 끝내기  Ctrl+Alt+W",
+            Collapse => "도구 막대 접기  Tab",
+            Quit => "여기펜 완전히 종료",
         }
     }
     fn width(self) -> f32 {
         match self {
             Grip => 24.,
             Color(_) => 34.,
-            Finish => 74.,
-            _ => 43.,
+            Collapse => 36.,
+            Quit => 74.,
+            _ => 41.,
         }
     }
     fn gap(self) -> f32 {
         match self {
-            Color(0) | Undo | Capture | Finish => GAP,
+            Color(0) | Undo | Capture | Quit => GAP,
             _ => 0.,
         }
     }
@@ -102,13 +108,14 @@ impl Button {
 
 pub struct Toolbar {
     surface: Surface,
+    compact: Option<Bitmap>,
     origin: POINT,
     scale: f32,
     pub hover: Option<Button>,
 }
 impl Toolbar {
     pub fn new(work: RECT, dpi: f32) -> Result<Self> {
-        let width = Finish.right() + 8.;
+        let width = Quit.right() + 8.;
         let scale = dpi.min((work.right - work.left - 12) as f32 / width);
         let size = SIZE {
             cx: (width * scale).ceil() as i32,
@@ -122,8 +129,35 @@ impl Toolbar {
             origin,
             scale,
             surface: Surface::new(size)?,
+            compact: None,
             hover: None,
         })
+    }
+    pub fn collapsed(&self) -> bool {
+        self.compact.is_some()
+    }
+    fn size(&self) -> SIZE {
+        self.compact.as_ref().unwrap_or(&self.surface.bitmap).size
+    }
+    pub fn toggle(&mut self, work: RECT) -> Result<()> {
+        // Keep the icon over the collapse button so the next click can undo the fold.
+        let side = (ICON_SIDE * self.scale).round() as i32;
+        let direction = if self.collapsed() { -1 } else { 1 };
+        self.compact = if self.collapsed() {
+            None
+        } else {
+            Some(toolbar_icon(side)?)
+        };
+        self.hover = None;
+        self.move_inside(
+            POINT {
+                x: self.origin.x
+                    + direction * ((Collapse.center() * self.scale).round() as i32 - side / 2),
+                y: self.origin.y + direction * ((ROW * self.scale).round() as i32 - side / 2),
+            },
+            work,
+        );
+        Ok(())
     }
     // Keep the grabbed point in toolbar units across changes of DPI or available width.
     pub fn grip_offset(&self, point: Pt) -> Pt {
@@ -136,14 +170,26 @@ impl Toolbar {
         }
     }
     pub fn place(&mut self, pointer: POINT, offset: Pt, work: RECT) {
-        let p = self.dragged_origin(pointer, offset);
-        let size = self.surface.bitmap.size;
+        self.move_inside(self.dragged_origin(pointer, offset), work);
+    }
+    fn move_inside(&mut self, p: POINT, work: RECT) {
+        let size = self.size();
         self.origin = POINT {
             x: p.x.clamp(work.left, (work.right - size.cx).max(work.left)),
             y: p.y.clamp(work.top, (work.bottom - size.cy).max(work.top)),
         };
     }
+    pub fn past_drag_threshold(&self, pointer: POINT, offset: Pt) -> bool {
+        let p = self.dragged_origin(pointer, offset);
+        let threshold = (4. * self.scale).round() as i32;
+        (p.x - self.origin.x).abs() >= threshold || (p.y - self.origin.y).abs() >= threshold
+    }
     pub fn hit(&self, p: Pt) -> Option<Button> {
+        if let Some(icon) = &self.compact {
+            return ((0.0..icon.size.cx as f32).contains(&p.X)
+                && (0.0..icon.size.cy as f32).contains(&p.Y))
+            .then_some(Grip);
+        }
         if (p.Y / self.scale - ROW).abs() > 25. {
             return None;
         }
@@ -159,6 +205,9 @@ impl Toolbar {
         heavy: bool,
         board: &Board,
     ) -> Result<()> {
+        if let Some(icon) = &self.compact {
+            return icon.present(hwnd, self.origin);
+        }
         let s = self.scale;
         let width = self.surface.bitmap.size.cx as f32;
         self.surface.paint(hwnd, self.origin, false, |g| {
@@ -194,7 +243,7 @@ impl Toolbar {
                 }
                 g.color(if active { MINT } else { FG }, if dim { 0.34 } else { 1. });
                 match b {
-                    Finish => g.label("끝내기", 14. * s, pos)?,
+                    Quit => g.label("앱 종료", 14. * s, pos)?,
                     Grip => {
                         g.color(0x91a4bc, 1.);
                         for u in [-3., 3.] {
@@ -265,6 +314,7 @@ fn icon(g: &Surface, center: Pt, s: f32, b: Button) {
         g.box_area(rect(p.X, p.Y, w * s, h * s), r * s, 1.8 * s);
     };
     match b {
+        Collapse => path(&[(5, 12), (19, 12)]),
         ToolBtn(Cursor) => {
             path(&[(5, 3), (20, 13), (13, 14), (10, 20), (5, 3)]);
             path(&[(13, 14), (18, 21)])
@@ -355,6 +405,81 @@ fn icon(g: &Surface, center: Pt, s: f32, b: Button) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapse_keeps_the_icon_under_the_button_and_restores_the_bar() -> Result<()> {
+        let work = RECT {
+            left: -2560,
+            top: -183,
+            right: 0,
+            bottom: 1370,
+        };
+        for scale in [1., 1.25, 1.5] {
+            let mut bar = Toolbar::new(work, scale)?;
+            let original = bar.origin;
+            let size = bar.size();
+            let button = Pt::new(Collapse.center(), ROW) * scale;
+            assert_eq!(bar.hit(button), Some(Collapse));
+            let center = POINT {
+                x: original.x + button.X.round() as i32,
+                y: original.y + button.Y.round() as i32,
+            };
+            bar.hover = Some(Collapse);
+            bar.toggle(work)?;
+            let side = (40. * scale) as i32;
+            assert_eq!(bar.size(), SIZE { cx: side, cy: side });
+            assert_eq!(bar.origin.x + side / 2, center.x);
+            assert_eq!(bar.origin.y + side / 2, center.y);
+            assert!(bar.hover.is_none() && bar.hit(button).is_none());
+            let grip = Pt::new(20., 20.) * scale;
+            assert_eq!(bar.hit(grip), Some(Grip));
+            let offset = bar.grip_offset(grip);
+            assert!(!bar.past_drag_threshold(
+                POINT {
+                    x: center.x + 2,
+                    ..center
+                },
+                offset
+            ));
+            assert!(bar.past_drag_threshold(
+                POINT {
+                    y: center.y - 10,
+                    ..center
+                },
+                offset
+            ));
+            let pixels = bar.compact.as_ref().unwrap().pixels();
+            assert_eq!(pixels[3], 0);
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[1] > 200 && p[3] > 240)
+            );
+            bar.toggle(work)?;
+            assert_eq!((bar.origin, bar.size()), (original, size));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn icon_can_reach_the_edges_and_restore_inside_the_display() -> Result<()> {
+        let work = RECT {
+            left: 1920,
+            top: 25,
+            right: 3840,
+            bottom: 1050,
+        };
+        let mut bar = Toolbar::new(work, 1.)?;
+        bar.toggle(work)?;
+        bar.place(POINT { x: 1921, y: 1049 }, Pt::new(20., 20.), work);
+        assert_eq!(bar.origin, POINT { x: 1920, y: 1010 });
+        bar.toggle(work)?;
+        assert_eq!(bar.origin.x, work.left);
+        assert_eq!(bar.origin.y + bar.size().cy, work.bottom);
+        Ok(())
+    }
 
     #[test]
     fn drop_rescales_the_grip_and_keeps_the_whole_bar_in_the_work_area() -> Result<()> {

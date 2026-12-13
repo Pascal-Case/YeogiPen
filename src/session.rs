@@ -23,7 +23,7 @@ pub struct Session {
     monitor: Monitor,
     layer: Surface,
     toolbar: Toolbar,
-    bar_drag: Option<Pt>,
+    bar_drag: Option<BarDrag>,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
@@ -41,6 +41,11 @@ const RESTACK: usize = 2;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
 const FRAME_TIME: Duration = Duration::from_millis(16);
+
+struct BarDrag {
+    offset: Pt,
+    moving: bool,
+}
 
 struct Flash {
     stroke: Element,
@@ -98,7 +103,10 @@ impl Session {
         if self.monitor == target {
             return Ok(());
         }
-        let toolbar = Toolbar::new(target.work, target.scale)?;
+        let mut toolbar = Toolbar::new(target.work, target.scale)?;
+        if self.toolbar.collapsed() {
+            toolbar.toggle(target.work)?;
+        }
         if self.monitor.size != target.size {
             self.layer = Surface::new(target.size)?;
         }
@@ -358,11 +366,18 @@ impl Session {
         self.cancel_drag()?;
         match btn {
             ToolBtn(tool) => return self.select(tool),
+            Collapse => {
+                self.toolbar.toggle(self.monitor.work)?;
+                return self.paint_bar();
+            }
             Grip => {
                 // The toolbar is non-activating. Its thread needs the foreground
                 // to keep receiving mouse input outside the window in cursor mode.
                 self.focus_ink();
-                self.bar_drag = Some(self.toolbar.grip_offset(point));
+                self.bar_drag = Some(BarDrag {
+                    offset: self.toolbar.grip_offset(point),
+                    moving: !self.toolbar.collapsed(),
+                });
                 self.toolbar.hover = None;
                 unsafe {
                     SetCapture(self.bar);
@@ -386,8 +401,8 @@ impl Session {
                 self.paint_layer()?;
                 return self.capture();
             }
-            Finish => {
-                self.finished = true;
+            Quit => {
+                unsafe { PostQuitMessage(0) };
                 return Ok(());
             }
         }
@@ -426,6 +441,7 @@ impl Session {
             }
         } else {
             match key as u8 {
+                b'\t' if self.normal => Collapse,
                 b'V' => ToolBtn(Tool::Cursor),
                 b'P' => ToolBtn(Tool::Pen),
                 b'H' => ToolBtn(Tool::Marker),
@@ -442,7 +458,7 @@ impl Session {
         self.action(btn, Pt::default())
     }
     fn end_bar_drag(&mut self, drop_at: Option<POINT>) -> Result<()> {
-        let Some(offset) = self.bar_drag.take() else {
+        let Some(drag) = self.bar_drag.take() else {
             return Ok(());
         };
         unsafe {
@@ -451,12 +467,16 @@ impl Session {
             }
         }
         if let Some(point) = drop_at {
-            let target = Monitor::at_point(point)?;
-            if self.monitor != target {
-                self.switch_monitor(target)?;
-                self.paint_layer()?;
+            if drag.moving || self.toolbar.past_drag_threshold(point, drag.offset) {
+                let target = Monitor::at_point(point)?;
+                if self.monitor != target {
+                    self.switch_monitor(target)?;
+                    self.paint_layer()?;
+                }
+                self.toolbar.place(point, drag.offset, target.work);
+            } else {
+                self.toolbar.toggle(self.monitor.work)?;
             }
-            self.toolbar.place(point, offset, target.work);
         }
         self.paint_bar()?;
         if self.tool == Tool::Cursor {
@@ -465,9 +485,13 @@ impl Session {
         Ok(())
     }
     fn bar_motion(&mut self, point: Pt, screen: POINT) -> Result<()> {
-        if let Some(offset) = self.bar_drag {
+        if let Some(drag) = &mut self.bar_drag {
+            if !drag.moving && !self.toolbar.past_drag_threshold(screen, drag.offset) {
+                return Ok(());
+            }
+            drag.moving = true;
             // Preview freely across monitors. Commit the destination only on release.
-            let origin = self.toolbar.dragged_origin(screen, offset);
+            let origin = self.toolbar.dragged_origin(screen, drag.offset);
             unsafe {
                 SetWindowPos(
                     self.bar,
@@ -479,7 +503,7 @@ impl Session {
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 )?;
             }
-        } else {
+        } else if !self.toolbar.collapsed() {
             let hit = self.toolbar.hit(point);
             if self.toolbar.hover != hit {
                 self.toolbar.hover = hit;
@@ -635,6 +659,33 @@ mod tests {
             assert!(s.flashes.is_empty() && !s.finished && !s.board.can_undo());
             assert_eq!(s.tool, Tool::Quick);
         }
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn folding_and_switching_displays_preserves_drawing_state() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestFoldInk"), None)?;
+        let bar = window(w!("YeogiPen.TestFoldBar"), Some(ink))?;
+        let center = monitor(0, 0, 1280, 720, 1.);
+        let left = monitor(-1600, -183, 1600, 1000, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Marker, center)?;
+        s.color = 1;
+        s.heavy = true;
+        s.action(Button::Collapse, Pt::default())?;
+        assert!(s.toolbar.collapsed());
+        s.board
+            .begin(s.tool, Pt::new(50., 50.), COLORS[s.color], s.width(), 1.);
+        s.release(Pt::new(100., 50.))?;
+        s.switch_monitor(left)?;
+        assert!(s.toolbar.collapsed() && s.board.items.is_empty());
+        s.switch_monitor(center)?;
+        assert!(s.toolbar.collapsed());
+        s.action(Button::Collapse, Pt::default())?;
+        assert!(!s.toolbar.collapsed() && !s.finished);
+        assert_eq!((s.tool, s.color, s.heavy), (Tool::Marker, 1, true));
+        assert!(s.board.can_undo() && s.board.items[0].marker);
+        drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
     }

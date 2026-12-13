@@ -91,6 +91,27 @@ impl Bitmap {
             )
         }
     }
+    pub fn present(&self, hwnd: HWND, origin: POINT) -> Result<()> {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            BlendFlags: 0,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&origin),
+                Some(&self.size),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
 }
 impl Drop for Bitmap {
     fn drop(&mut self) {
@@ -172,24 +193,8 @@ impl Surface {
             let result = draw(self);
             self.target.EndDraw(None, None)?;
             result?;
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-                BlendFlags: 0,
-            };
-            UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&origin),
-                Some(&self.bitmap.size),
-                Some(self.bitmap.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )
         }
+        self.bitmap.present(hwnd, origin)
     }
     pub fn color(&self, rgb: u32, alpha: f32) {
         unsafe { self.brush.SetColor(&rgba(rgb, alpha)) }

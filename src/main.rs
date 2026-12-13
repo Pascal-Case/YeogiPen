@@ -56,9 +56,9 @@ fn run() -> Result<()> {
             let command = match msg.message {
                 WM_HOTKEY => msg.wParam.0 as i32,
                 START => 4,
-                TRAY => match msg.lParam.0 as u32 {
+                TRAY_ACTION if msg.hwnd == ink => match msg.lParam.0 as u32 {
                     WM_LBUTTONUP => 1,
-                    WM_RBUTTONUP => tray.menu(active.is_some())?,
+                    WM_RBUTTONUP | WM_CONTEXTMENU => tray.menu(active.is_some())?,
                     _ => 0,
                 },
                 READD_TRAY if msg.hwnd == ink => {
@@ -78,8 +78,8 @@ fn run() -> Result<()> {
                     match &mut active {
                         Some(s)
                             if command == 1
-                                && s.normal
-                                && (msg.message == TRAY || s.on_monitor(monitor)) =>
+                                && (msg.message == TRAY_ACTION
+                                    || (s.normal && s.on_monitor(monitor))) =>
                         {
                             active = None
                         }

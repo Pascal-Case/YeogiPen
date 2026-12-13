@@ -1,4 +1,7 @@
-use crate::{board::Pt, render::Surface};
+use crate::{
+    board::Pt,
+    render::{Bitmap, Surface},
+};
 use std::mem::size_of;
 use windows::{
     Win32::{
@@ -18,11 +21,12 @@ use windows::{
 pub const INK_CLASS: PCWSTR = w!("YeogiPen.Ink");
 pub const BAR_CLASS: PCWSTR = w!("YeogiPen.Bar");
 const APP_ICON: PCWSTR = PCWSTR(101u32 as _); // assets/YeogiPen.rc
-pub const TRAY: u32 = WM_APP + 1;
+const TRAY_CALLBACK: u32 = WM_APP + 1;
 pub const START: u32 = WM_APP + 2;
 pub const RESET_DISPLAY: u32 = WM_APP + 3;
 pub const CAPTURE_LOST: u32 = WM_APP + 4;
 pub const READD_TRAY: u32 = WM_APP + 5;
+pub const TRAY_ACTION: u32 = WM_APP + 6;
 
 pub fn alert(body: &str) {
     unsafe {
@@ -89,6 +93,14 @@ impl Monitor {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            TRAY_CALLBACK => {
+                // Shell callbacks can arrive directly here without passing through
+                // GetMessageW. Queue a distinct message for the session owner.
+                if matches!(l.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) {
+                    let _ = PostMessageW(Some(hwnd), TRAY_ACTION, w, l);
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -190,6 +202,32 @@ pub fn activate(hwnd: HWND) {
     }
 }
 
+fn load_app_icon(width: i32, height: i32) -> Result<HICON> {
+    unsafe {
+        let icon = LoadImageW(
+            Some(HINSTANCE(GetModuleHandleW(None)?.0)),
+            APP_ICON,
+            IMAGE_ICON,
+            width,
+            height,
+            LR_DEFAULTCOLOR,
+        )?;
+        Ok(HICON(icon.0))
+    }
+}
+
+pub fn toolbar_icon(side: i32) -> Result<Bitmap> {
+    let bitmap = Bitmap::new(SIZE { cx: side, cy: side })?;
+    let icon = load_app_icon(side, side)?;
+    unsafe {
+        let result = DrawIconEx(bitmap.dc, 0, 0, icon, side, side, 0, None, DI_NORMAL);
+        let _ = DestroyIcon(icon);
+        result?;
+        GdiFlush().ok()?;
+    }
+    Ok(bitmap)
+}
+
 pub struct Tray {
     data: NOTIFYICONDATAW,
     pub present: bool,
@@ -199,27 +237,19 @@ pub struct Tray {
 impl Tray {
     pub fn new(hwnd: HWND) -> Result<Self> {
         unsafe {
-            let icon = LoadImageW(
-                Some(HINSTANCE(GetModuleHandleW(None)?.0)),
-                APP_ICON,
-                IMAGE_ICON,
-                GetSystemMetrics(SM_CXSMICON),
-                GetSystemMetrics(SM_CYSMICON),
-                LR_DEFAULTCOLOR,
-            )?;
             let mut data = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 1,
                 uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                uCallbackMessage: TRAY,
-                hIcon: HICON(icon.0),
+                uCallbackMessage: TRAY_CALLBACK,
+                hIcon: load_app_icon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))?,
                 ..Default::default()
             };
             for (ch, c) in data
                 .szTip
                 .iter_mut()
-                .zip("여기펜 — 클릭하여 필기 시작 또는 끝내기".encode_utf16())
+                .zip("여기펜 — 클릭으로 필기 시작·중지, 오른쪽 클릭으로 메뉴 열기".encode_utf16())
             {
                 *ch = c;
             }
@@ -260,9 +290,9 @@ impl Tray {
                     MF_STRING,
                     1,
                     if active {
-                        w!("필기 끝내기")
+                        w!("필기 중지 후 트레이 대기")
                     } else {
-                        w!("연속 필기")
+                        w!("필기 시작")
                     },
                 )?;
                 AppendMenuW(menu, MF_STRING, 2, w!("한 번 짚기"))?;
@@ -395,5 +425,46 @@ impl Drop for Editor {
             let _ = DestroyWindow(self.hwnd);
             let _ = DeleteObject(self.font.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_window_forwards_sent_and_posted_tray_clicks_once() -> Result<()> {
+        let hwnd = window(w!("YeogiPen.TestTray"), None)?;
+        unsafe {
+            let mut msg = MSG::default();
+            let take = |msg: &mut MSG, kind| {
+                PeekMessageW(msg, Some(hwnd), kind, kind, PM_REMOVE).as_bool()
+            };
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            SendMessageW(
+                hwnd,
+                TRAY_CALLBACK,
+                Some(WPARAM(1)),
+                Some(LPARAM(WM_MOUSEMOVE as isize)),
+            );
+            assert!(!take(&mut msg, TRAY_ACTION));
+            for event in [WM_LBUTTONUP, WM_RBUTTONUP, WM_CONTEXTMENU] {
+                for posted in [false, true] {
+                    let event = LPARAM(event as isize);
+                    if posted {
+                        PostMessageW(Some(hwnd), TRAY_CALLBACK, WPARAM(1), event)?;
+                        assert!(take(&mut msg, TRAY_CALLBACK));
+                        DispatchMessageW(&msg);
+                    } else {
+                        SendMessageW(hwnd, TRAY_CALLBACK, Some(WPARAM(1)), Some(event));
+                    }
+                    assert!(take(&mut msg, TRAY_ACTION));
+                    assert_eq!(msg.lParam, event);
+                    assert!(!take(&mut msg, TRAY_ACTION));
+                }
+            }
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
     }
 }

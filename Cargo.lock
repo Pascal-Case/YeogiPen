@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "yeogipen"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "png",
  "windows",
