@@ -330,6 +330,7 @@ impl Surface {
         self.color(el.color, opacity * if el.marker { 0.36 } else { 1. });
         match &el.shape {
             Shape::Path(pts) => self.path(pts, o, size)?,
+            Shape::Line(a, b) => self.line(*a + o, *b + o, size),
             Shape::Arrow(a, b) => {
                 self.line(*a + o, *b + o, size);
                 self.path(&arrow_head(*a, *b, size), o, size)?;

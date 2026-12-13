@@ -11,6 +11,7 @@ pub enum Tool {
     Pen,
     Marker,
     Arrow,
+    Line,
     Rect,
     Ellipse,
     Text,
@@ -23,6 +24,7 @@ pub enum Tool {
 pub enum Shape {
     Path(Rc<Vec<Pt>>),
     Arrow(Pt, Pt),
+    Line(Pt, Pt),
     Rect(Pt, Pt),
     Ellipse(Pt, Pt),
     Text { value: Rc<str>, extent: Pt },
@@ -64,6 +66,7 @@ impl Element {
                 pts.windows(2).any(|s| segment(s[0], s[1]))
                     || (pts.len() == 1 && segment(pts[0], pts[0]))
             }
+            Shape::Line(a, b) => segment(*a, *b),
             Shape::Arrow(a, b) => {
                 let [c, _, d] = arrow_head(*a, *b, self.size);
                 segment(*a, *b) || segment(c, *b) || segment(d, *b)
@@ -220,6 +223,7 @@ impl Board {
                 self.preview = Some(Element {
                     shape: match tool {
                         Tool::Arrow => Shape::Arrow(p, p),
+                        Tool::Line => Shape::Line(p, p),
                         Tool::Rect => Shape::Rect(p, p),
                         Tool::Ellipse => Shape::Ellipse(p, p),
                         _ => Shape::Path(Rc::new(vec![p])),
@@ -245,7 +249,10 @@ impl Board {
         let Some(g) = &mut self.drag else { return };
         if let Some(el) = &mut self.preview {
             match &mut el.shape {
-                Shape::Arrow(_, end) | Shape::Rect(_, end) | Shape::Ellipse(_, end) => *end = p,
+                Shape::Line(_, end)
+                | Shape::Arrow(_, end)
+                | Shape::Rect(_, end)
+                | Shape::Ellipse(_, end) => *end = p,
                 Shape::Path(pts) if (p - *pts.last().unwrap()).length_squared() > 0.16 => {
                     Rc::make_mut(pts).push(p);
                 }
@@ -284,8 +291,10 @@ impl Board {
             if g.tool == Tool::Ellipse && (p.X == g.start.X || p.Y == g.start.Y) {
                 return None;
             }
-            if matches!(g.tool, Tool::Arrow | Tool::Rect | Tool::Ellipse)
-                && (p - g.start).length() < 2.
+            if matches!(
+                g.tool,
+                Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse
+            ) && (p - g.start).length() < 2.
             {
                 return None;
             }
@@ -307,6 +316,27 @@ mod tests {
     fn line(b: &mut Board, t: Tool) {
         b.begin(t, p(100., 100.), 0, 4., 1.);
         b.finish(p(200., 200.));
+    }
+    #[test]
+    fn straight_line_ignores_intermediate_points_and_empty_clicks() {
+        let mut b = Board::default();
+        let a = p(120., 40.);
+        let end = p(10., 40.);
+        b.begin(Tool::Line, a, COLORS[0], 4., 1.);
+        b.finish(a);
+        assert!(!b.can_undo());
+        b.begin(Tool::Line, a, COLORS[0], 4., 1.);
+        b.update(p(60., 100.));
+        b.finish(end);
+        assert!(b.items[0].hit(p(60., 40.), 0.));
+        assert!(!b.items[0].hit(p(60., 100.), 0.));
+        b.begin(Tool::Eraser, end, 0, 0., 1.);
+        b.finish(end);
+        assert!(b.items.is_empty());
+        b.undo();
+        assert!(matches!(b.items[0].shape, Shape::Line(_, _)));
+        b.redo();
+        assert!(b.items.is_empty());
     }
     #[test]
     fn reversed_ellipse_has_a_selectable_outline_and_empty_center() {
@@ -393,13 +423,26 @@ mod tests {
     }
     #[test]
     fn undo_is_per_gesture() {
-        for tool in [Tool::Pen, Tool::Marker, Tool::Arrow, Tool::Rect] {
+        for tool in [
+            Tool::Pen,
+            Tool::Marker,
+            Tool::Arrow,
+            Tool::Rect,
+            Tool::Line,
+            Tool::Ellipse,
+        ] {
             let mut b = Board::default();
             line(&mut b, tool);
-            b.begin(Tool::Move, p(100., 100.), 0, 4., 1.);
+            let edge = if tool == Tool::Ellipse {
+                p(150., 100.)
+            } else {
+                p(100., 100.)
+            };
+            b.begin(Tool::Move, edge, 0, 4., 1.);
+            assert!(b.dragging());
             b.update(p(215., 300.));
             b.cancel();
-            assert!(b.items[0].hit(p(100., 100.), 0.));
+            assert!(b.items[0].hit(edge, 0.));
             b.begin(Tool::Eraser, p(50., 100.), 0, 4., 1.);
             b.finish(p(300., 100.));
             assert!(b.items.is_empty());
