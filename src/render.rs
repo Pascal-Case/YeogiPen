@@ -245,6 +245,48 @@ impl Surface {
             }
         }
     }
+    pub fn spotlight(&self, center: Pt, radius: f32, rectangular: bool) -> Result<()> {
+        let w = self.bitmap.size.cx as f32;
+        let h = self.bitmap.size.cy as f32;
+        self.color(0x060d1b, 0.67);
+        unsafe {
+            // Even-odd fill leaves the original pixels in the aperture untouched.
+            let mask = self.d2d.CreatePathGeometry()?;
+            let sink = mask.Open()?;
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            sink.BeginFigure(Pt::default(), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&[Pt::new(w, 0.), Pt::new(w, h), Pt::new(0., h)]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let r = radius;
+            if rectangular {
+                let half = r * 0.6;
+                sink.BeginFigure(center - Pt::new(r, half), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[
+                    center + Pt::new(r, -half),
+                    center + Pt::new(r, half),
+                    center + Pt::new(-r, half),
+                ]);
+            } else {
+                sink.BeginFigure(center - Pt::new(r, 0.), D2D1_FIGURE_BEGIN_FILLED);
+                for x in [r, -r] {
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: center + Pt::new(x, 0.),
+                        size: D2D_SIZE_F {
+                            width: r,
+                            height: r,
+                        },
+                        rotationAngle: 0.,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.target.FillGeometry(&mask, &self.brush, None);
+        }
+        Ok(())
+    }
     fn path(&self, pts: &[Pt], offset: Pt, size: f32) -> Result<()> {
         if pts.len() == 1 {
             self.disk(pts[0] + offset, size * 0.5);
