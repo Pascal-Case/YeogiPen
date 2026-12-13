@@ -1,6 +1,6 @@
 use crate::{
     board::{Board, COLORS, Element, Pt, Tool},
-    capture::{self, Picture},
+    capture::{self, Destination, Picture},
     native::*,
     render::Surface,
     toolbar::{Button, Toolbar},
@@ -25,6 +25,7 @@ pub struct Session {
     toolbar: Toolbar,
     bar_drag: Option<BarDrag>,
     selection: Option<capture::Selection>,
+    copied: bool,
     board: Board,
     other_boards: HashMap<(i32, i32), Board>,
     editor: Option<Editor>,
@@ -43,6 +44,7 @@ const FADE_TIMER: usize = 1;
 const LASER_TIMER: usize = 3;
 const TRAIL_TIME: Duration = Duration::from_millis(220);
 const RESTACK: usize = 2;
+const COPY_NOTICE: usize = 4;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
 const FRAME_TIME: Duration = Duration::from_millis(16);
@@ -129,6 +131,7 @@ impl Session {
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
             bar_drag: None,
             selection: None,
+            copied: false,
             monitor,
             board: Board::default(),
             other_boards: HashMap::new(),
@@ -204,6 +207,18 @@ impl Session {
                 }
                 if let Some(selection) = &self.selection {
                     selection.paint(g, self.monitor.scale)?;
+                }
+                if self.copied {
+                    let s = self.monitor.scale;
+                    let x = self.monitor.size.cx as f32 / 2.;
+                    g.color(0x101a29, 0.97);
+                    g.box_area(
+                        crate::render::rect(x - 116. * s, 30. * s, 232. * s, 38. * s),
+                        8. * s,
+                        0.,
+                    );
+                    g.color(0x82f2d0, 1.);
+                    g.label("클립보드에 복사했습니다", 14. * s, Pt::new(x, 49. * s))?;
                 }
                 let now = Instant::now();
                 for flash in &self.flashes {
@@ -456,23 +471,30 @@ impl Session {
         }
         self.paint_layer()
     }
-    fn start_selection(&mut self) -> Result<()> {
+    fn start_selection(&mut self, destination: Destination) -> Result<()> {
         if !self.normal {
             return Ok(());
         }
         self.cancel_drag()?;
         self.toolbar.hover = None;
-        self.selection = Some(capture::Selection::default());
+        self.copied = false;
+        self.selection = Some(capture::Selection {
+            destination,
+            drag: None,
+        });
         show(self.bar, false);
         set_input(self.ink, false, IDC_CROSS)?;
         self.paint_layer()
     }
     fn end_selection(&mut self, region: Option<RECT>) -> Result<()> {
+        let Some(selection) = self.selection.take() else {
+            return Ok(());
+        };
         self.cancel_drag()?;
         // Restore the original tool and repaint without the selection before compositing.
         self.select(self.tool)?;
         if let Some(area) = region {
-            self.capture(Some(area))?;
+            self.capture(Some(area), selection.destination)?;
         }
         Ok(())
     }
@@ -513,7 +535,7 @@ impl Session {
         }
         Ok(true)
     }
-    fn capture(&mut self, region: Option<RECT>) -> Result<()> {
+    fn capture(&mut self, region: Option<RECT>, destination: Destination) -> Result<()> {
         self.toolbar.hover = None;
         show(self.bar, false);
         show(self.ink, false);
@@ -526,7 +548,11 @@ impl Session {
             } else {
                 picture
             };
-            if let Some(path) = capture::choose_path(self.ink)? {
+            if destination == Destination::Clipboard {
+                picture.copy_to_clipboard(self.ink)?;
+                self.copied = unsafe { SetTimer(Some(self.ink), COPY_NOTICE, 1300, None) } != 0;
+                self.paint_layer()?;
+            } else if let Some(path) = capture::choose_path(self.ink)? {
                 picture
                     .save(&path)
                     .map_err(|e| Error::new(E_FAIL, format!("PNG를 저장할 수 없습니다.\n{e}")))?;
@@ -534,7 +560,12 @@ impl Session {
             Ok::<(), Error>(())
         })();
         if let Err(e) = outcome {
-            alert(&format!("화면 캡처를 완료하지 못했습니다.\n{e}"));
+            let message = if destination == Destination::Clipboard {
+                "클립보드에 복사할 수 없습니다. 잠시 후 다시 시도하세요."
+            } else {
+                "화면 캡처를 완료하지 못했습니다."
+            };
+            alert(&format!("{message}\n{e}"));
         }
         show(self.bar, self.normal);
         if self.tool == Tool::Cursor {
@@ -582,8 +613,9 @@ impl Session {
                 self.clear_flashes();
             }
             Capture => {
+                self.copied = false;
                 self.paint_layer()?;
-                return self.capture(None);
+                return self.capture(None, Destination::Png);
             }
             Quit => {
                 unsafe { PostQuitMessage(0) };
@@ -620,7 +652,8 @@ impl Session {
                 b'Z' if key_down(VK_SHIFT) => Redo,
                 b'Z' => Undo,
                 b'Y' => Redo,
-                b'S' if key_down(VK_SHIFT) => return self.start_selection(),
+                b'S' if key_down(VK_SHIFT) => return self.start_selection(Destination::Png),
+                b'C' if key_down(VK_SHIFT) => return self.start_selection(Destination::Clipboard),
                 b'S' => Capture,
                 _ => return Ok(()),
             }
@@ -784,6 +817,13 @@ impl Session {
                 }
                 WM_TIMER if msg.wParam.0 == FADE_TIMER => self.update_flashes()?,
                 WM_TIMER if msg.wParam.0 == RESTACK => self.restack()?,
+                WM_TIMER if msg.wParam.0 == COPY_NOTICE => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.ink), COPY_NOTICE);
+                    }
+                    self.copied = false;
+                    self.paint_layer()?;
+                }
                 CAPTURE_LOST if self.board.dragging() && unsafe { GetCapture() } != hwnd => {
                     self.board.cancel();
                     self.paint_layer()?;
@@ -802,6 +842,7 @@ impl Drop for Session {
         let _ = self.cancel_drag();
         self.clear_flashes();
         unsafe {
+            let _ = KillTimer(Some(self.ink), COPY_NOTICE);
             let _ = KillTimer(Some(self.ink), RESTACK);
             let restore = GetForegroundWindow() == self.ink;
             show(self.bar, false);
@@ -897,7 +938,7 @@ mod tests {
         let mut s = Session::new(ink, bar, Tool::Marker, display)?;
         let p = Pt::new(40., 50.);
         s.board.add_text(p, "예시", 24., COLORS[0], p);
-        s.start_selection()?;
+        s.start_selection(Destination::Png)?;
         let msg = MSG {
             hwnd: ink,
             message: WM_KEYDOWN,
@@ -905,6 +946,10 @@ mod tests {
             ..Default::default()
         };
         assert!(s.process(&msg)?);
+        assert!(s.selection.is_none());
+        s.start_selection(Destination::Clipboard)?;
+        assert!(s.process(&msg)?);
+        assert!(!s.copied);
         assert!(s.selection.is_none() && !s.finished && s.board.can_undo());
         assert_eq!(s.board.items.len(), 1);
         assert_eq!(s.tool, Tool::Marker);

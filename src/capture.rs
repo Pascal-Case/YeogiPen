@@ -14,6 +14,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
         UI::Controls::Dialogs::*,
     },
     core::{Error, PWSTR, Result, w},
@@ -24,9 +28,17 @@ pub struct Picture {
     rgb: Vec<u8>,
 }
 
-// Client coordinates are already physical pixels on this per-monitor DPI aware window.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Destination {
+    #[default]
+    Png,
+    Clipboard,
+}
+
+// Client coordinates are physical pixels on this per-monitor DPI aware window.
 #[derive(Default)]
 pub struct Selection {
+    pub destination: Destination,
     pub drag: Option<(Pt, Pt)>,
 }
 
@@ -76,7 +88,11 @@ impl Selection {
                 0.,
             );
             g.color(0xffffff, 1.);
-            g.label("캡처할 영역을 드래그하세요  ·  Esc 취소", 14. * scale, p)?;
+            let hint = match self.destination {
+                Destination::Png => "저장할 영역을 드래그하세요  ·  Esc 취소",
+                Destination::Clipboard => "복사할 영역을 드래그하세요  ·  Esc 취소",
+            };
+            g.label(hint, 14. * scale, p)?;
         }
         Ok(())
     }
@@ -104,6 +120,59 @@ fn compose(background: &[u8], ink: &[u8]) -> Vec<u8> {
 }
 
 impl Picture {
+    // CF_DIB uses a 40-byte BITMAPINFOHEADER followed by bottom-up, DWORD-aligned BGR rows.
+    fn dib(&self) -> Vec<u8> {
+        let width = self.size.cx as usize * 3;
+        let stride = width.next_multiple_of(4);
+        let mut bytes = vec![0; 40 + stride * self.size.cy as usize];
+        bytes[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.size.cx.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.size.cy.to_le_bytes());
+        bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&24u16.to_le_bytes());
+        for (src, dst) in self
+            .rgb
+            .chunks_exact(width)
+            .rev()
+            .zip(bytes[40..].chunks_exact_mut(stride))
+        {
+            for (&[r, g, b], pixel) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<3>().0)
+            {
+                *pixel = [b, g, r];
+            }
+        }
+        bytes
+    }
+
+    pub fn copy_to_clipboard(&self, owner: HWND) -> Result<()> {
+        const CF_DIB: u32 = 8;
+        let data = self.dib();
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+            let result = (|| {
+                let dest = GlobalLock(mem);
+                if dest.is_null() {
+                    return Err(Error::from_thread());
+                }
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dest.cast::<u8>(), data.len());
+                let _ = GlobalUnlock(mem);
+                OpenClipboard(Some(owner))?;
+                let transfer =
+                    EmptyClipboard().and_then(|_| SetClipboardData(CF_DIB, Some(HANDLE(mem.0))));
+                let _ = CloseClipboard();
+                transfer.map(|_| ())
+            })();
+            // Ownership passes to Windows only after a successful SetClipboardData.
+            if result.is_err() {
+                let _ = GlobalFree(Some(mem));
+            }
+            result
+        }
+    }
     pub fn crop(mut self, region: RECT) -> Self {
         let width = (region.right - region.left) as usize;
         let height = (region.bottom - region.top) as usize;
@@ -218,9 +287,27 @@ pub fn choose_path(owner: HWND) -> Result<Option<PathBuf>> {
 mod tests {
     use super::*;
     #[test]
+    fn clipboard_dib_has_padded_bottom_up_bgr_rows() {
+        let image = Picture {
+            size: SIZE { cx: 2, cy: 2 },
+            rgb: (1..=12).collect(),
+        };
+        let bytes = image.dib();
+        assert_eq!(
+            &bytes[..16],
+            &[40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0]
+        );
+        assert_eq!(
+            &bytes[40..],
+            &[9, 8, 7, 12, 11, 10, 0, 0, 3, 2, 1, 6, 5, 4, 0, 0]
+        );
+    }
+
+    #[test]
     fn reverse_selection_clips_to_pixels_and_keeps_the_last_row() {
         let size = SIZE { cx: 4, cy: 3 };
         let mut selection = Selection {
+            destination: Destination::Png,
             drag: Some((Pt::new(8., 6.), Pt::new(2., 1.))),
         };
         let r = selection.bounds(size).unwrap();
