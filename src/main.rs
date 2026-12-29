@@ -55,7 +55,15 @@ fn run() -> Result<()> {
                 0 => break,
                 _ => (),
             }
+            if let Some(session) = &active
+                && session.confirming()
+                && matches!(msg.message, WM_HOTKEY | START | TRAY_ACTION)
+            {
+                session.focus_confirmation();
+                continue;
+            }
             let command = match msg.message {
+                CLOSE_REQUEST if msg.hwnd == ink => 3,
                 WM_HOTKEY => msg.wParam.0 as i32,
                 START => 4,
                 TRAY_ACTION if msg.hwnd == ink => match msg.lParam.0 as u32 {
@@ -97,7 +105,7 @@ fn run() -> Result<()> {
                                 && (msg.message == TRAY_ACTION
                                     || (!s.hidden && s.normal && s.on_monitor(monitor))) =>
                         {
-                            active = None
+                            s.request_stop(false)?;
                         }
                         Some(s) => {
                             s.normal |= tool == Tool::Pen;
@@ -106,7 +114,10 @@ fn run() -> Result<()> {
                         None => active = Some(Session::start(ink, bar, tool, monitor)?),
                     }
                 }
-                3 => break,
+                3 => match &mut active {
+                    Some(s) => s.request_stop(true)?,
+                    None => break,
+                },
                 _ => {
                     let handled = if let Some(s) = &mut active {
                         s.process(&msg)?

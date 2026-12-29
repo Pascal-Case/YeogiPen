@@ -27,6 +27,8 @@ pub const RESET_DISPLAY: u32 = WM_APP + 3;
 pub const CAPTURE_LOST: u32 = WM_APP + 4;
 pub const READD_TRAY: u32 = WM_APP + 5;
 pub const TRAY_ACTION: u32 = WM_APP + 6;
+pub const CLOSE_REQUEST: u32 = WM_APP + 7;
+pub const PROMPT_CLASS: PCWSTR = w!("YeogiPen.Prompt");
 pub const TOGGLE_PAUSE: i32 = 6;
 pub const TOGGLE_VISIBILITY: i32 = 5;
 
@@ -104,7 +106,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                PostQuitMessage(0);
+                let _ = PostMessageW(Some(hwnd), CLOSE_REQUEST, w, l);
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE => {
@@ -135,7 +137,7 @@ pub fn window(class: PCWSTR, owner: Option<HWND>) -> Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hCursor: LoadCursorW(
                 None,
-                if owner.is_some() {
+                if owner.is_some() || class == PROMPT_CLASS {
                     IDC_ARROW
                 } else {
                     IDC_CROSS
@@ -365,6 +367,7 @@ impl Drop for Tray {
 
 pub struct Editor {
     pub hwnd: HWND,
+    pub target: Option<usize>,
     font: HFONT,
     pub origin: Pt,
     pub size: f32,
@@ -372,6 +375,37 @@ pub struct Editor {
     pub width: f32,
 }
 impl Editor {
+    pub fn has_text(&self) -> bool {
+        unsafe { GetWindowTextLengthW(self.hwnd) != 0 || self.composition(false) }
+    }
+    // The first Enter belongs to an active IME, even when it arrives as VK_RETURN.
+    pub fn composition(&self, complete: bool) -> bool {
+        unsafe {
+            let ime = ImmGetContext(self.hwnd);
+            if ime.is_invalid() {
+                return false;
+            }
+            let composing = ImmGetCompositionStringW(ime, GCS_COMPSTR, None, 0) > 0;
+            if composing && complete {
+                let _ = ImmNotifyIME(ime, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            }
+            let _ = ImmReleaseContext(self.hwnd, ime);
+            composing
+        }
+    }
+    pub fn prefill(&mut self, index: usize, value: &str) -> Result<()> {
+        unsafe {
+            SetWindowTextW(self.hwnd, &HSTRING::from(value.replace('\n', "\r\n")))?;
+            SendMessageW(
+                self.hwnd,
+                windows::Win32::UI::Controls::EM_SETSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+        }
+        self.target = Some(index);
+        Ok(())
+    }
     pub fn new(parent: HWND, point: Pt, display: &Monitor, size: f32, color: u32) -> Result<Self> {
         let s = display.scale;
         let width = ((410. * s) as i32).min(display.size.cx - 12);
@@ -428,6 +462,7 @@ impl Editor {
             let _ = SetFocus(Some(hwnd));
             Ok(Self {
                 hwnd,
+                target: None,
                 font,
                 origin: Pt::new(x as f32, y as f32),
                 size,
@@ -437,12 +472,8 @@ impl Editor {
         }
     }
     pub fn content(&self, surface: &Surface) -> Result<(String, Pt)> {
+        self.composition(true);
         unsafe {
-            let ime = ImmGetContext(self.hwnd);
-            if !ime.is_invalid() {
-                let _ = ImmNotifyIME(ime, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-                let _ = ImmReleaseContext(self.hwnd, ime);
-            }
             let mut buf = vec![0u16; GetWindowTextLengthW(self.hwnd) as usize + 1];
             let len = GetWindowTextW(self.hwnd, &mut buf) as usize;
             let text = String::from_utf16_lossy(&buf[..len]).replace("\r\n", "\n");

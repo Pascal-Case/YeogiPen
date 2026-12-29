@@ -1,5 +1,5 @@
 use crate::{
-    board::{Board, COLORS, Pt, Tool},
+    board::{Board, COLORS, PageTurn, Pages, Pt, Tool},
     native::toolbar_icon,
     render::{Bitmap, Surface, rect},
 };
@@ -23,11 +23,35 @@ pub enum Page {
     Palette,
     Camera,
     More,
+    Notebook,
     Layout,
     Confirm,
+    Ask(Question),
     Saved,
     Light,
     Zoom,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    Stop,
+    Quit,
+    FinishZoom,
+    Pause,
+    MoveScreen,
+}
+impl Question {
+    pub fn zoom(self) -> bool {
+        !matches!(self, Self::Stop | Self::Quit)
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Stop => "필기를 중지할까요?",
+            Self::Quit => "앱을 종료할까요?",
+            Self::FinishZoom => "확대를 끝낼까요?",
+            Self::Pause => "일시정지할까요?",
+            Self::MoveScreen => "모니터를 옮길까요?",
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Button {
@@ -57,6 +81,7 @@ pub enum Button {
     Close,
     Position(Side),
     ResetNumber,
+    Turn(PageTurn),
     Snap,
     Spotlight,
     SpotShape,
@@ -64,6 +89,9 @@ pub enum Button {
     Magnify,
     ZoomBy(i32),
     LeaveZoom,
+    Discard,
+    SaveAndLeave,
+    Cancel,
     LeaveSpot,
 }
 use Button::*;
@@ -130,7 +158,7 @@ impl Button {
             ToolBtn(Ellipse) => ("타원", "O"),
             Fixed(Rect) => ("정사각형", "Shift+R"),
             Fixed(_) => ("원", "Shift+O"),
-            ToolBtn(Text) => ("텍스트", "T"),
+            ToolBtn(Text) => ("텍스트 추가·수정", "T"),
             ToolBtn(Number) => ("번호 찍기", "N"),
             ToolBtn(Move) => ("이동", "M"),
             ToolBtn(Eraser) => ("지우개", "E"),
@@ -160,6 +188,9 @@ impl Button {
             Help => ("도움말", "F1"),
             Close => ("닫기", "Esc"),
             ResetNumber => ("다음 번호를 1로", "Shift+N"),
+            Turn(PageTurn::Previous) => ("이전 페이지", "Ctrl+PageUp"),
+            Turn(PageTurn::Next) => ("다음 페이지", "Ctrl+PageDown"),
+            Turn(PageTurn::New) => ("새 페이지", ""),
             Snap => ("선·형광펜 방향 보정", "Shift 유지"),
             Spotlight => ("스포트라이트", "S"),
             SpotShape => ("모양 바꾸기", "우클릭"),
@@ -167,6 +198,9 @@ impl Button {
             Magnify => ("영역 확대", "Z"),
             ZoomBy(n) => (if n > 0 { "확대" } else { "축소" }, "휠"),
             LeaveZoom => ("확대 끝내기", "Esc"),
+            Discard => ("저장 없이 끝내기", ""),
+            SaveAndLeave => ("저장하고 확대 끝내기", ""),
+            Cancel => ("취소", "Esc"),
             LeaveSpot => ("스포트라이트 끄기", "Esc"),
             Position(side) => (
                 match side {
@@ -186,8 +220,10 @@ impl Button {
                     Page::Palette => "색상과 굵기",
                     Page::Camera => "캡처",
                     Page::More => "더보기",
+                    Page::Notebook => "필기 페이지",
                     Page::Layout => "도구 막대 배치",
                     Page::Confirm => "필기 중지·앱 종료…",
+                    Page::Ask(q) => q.title(),
                     Page::Saved => "PNG 저장 완료",
                     Page::Light => "스포트라이트 설정",
                     Page::Zoom => "확대 조절",
