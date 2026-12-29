@@ -4,7 +4,7 @@ use crate::{
     cursor::Pointer,
     native::*,
     render::{Surface, Zoom},
-    toolbar::{Button, Mode, Page, Popup, Side, Toolbar, View},
+    toolbar::{Button, Mode, Page, Popup, Question, Side, Toolbar, View},
 };
 use std::{
     collections::HashMap,
@@ -26,6 +26,7 @@ pub struct Session {
     layer: Surface,
     toolbar: Toolbar,
     popup: Option<Popup>,
+    pending: Option<Pending>,
     placements: HashMap<(i32, i32), (Side, POINT)>,
     storage: capture::Storage,
     resume: Tool,
@@ -75,6 +76,20 @@ struct ZoomSession {
 struct BarDrag {
     offset: Pt,
     moving: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Transition {
+    Stop,
+    Quit,
+    FinishZoom,
+    Select(Tool, Monitor),
+    DropBar(Monitor, POINT, Pt),
+}
+struct Pending {
+    next: Transition,
+    panel: Popup,
+    focus: HWND,
 }
 
 struct Spotlight {
@@ -170,6 +185,7 @@ impl Session {
             layer: Surface::new(monitor.size)?,
             toolbar: Toolbar::new(monitor.work, monitor.scale)?,
             popup: None,
+            pending: None,
             placements: HashMap::new(),
             storage: capture::Storage::load(),
             resume: if tool == Tool::Cursor {
@@ -208,6 +224,139 @@ impl Session {
     }
     pub fn on_monitor(&self, monitor: Monitor) -> bool {
         self.monitor.origin == monitor.origin
+    }
+    fn has_work(&self) -> bool {
+        self.board.has_work()
+            || self.editor.as_ref().is_some_and(Editor::has_text)
+            || self.other_boards.values().any(Board::has_work)
+            || self.zoom.as_ref().is_some_and(|z| z.original.has_work())
+    }
+    fn warning(&self, next: Transition) -> Option<Question> {
+        let zoom_work = self.zoom.is_some()
+            && (self.board.has_work() || self.editor.as_ref().is_some_and(Editor::has_text));
+        match next {
+            Transition::Stop => self.has_work().then_some(Question::Stop),
+            Transition::Quit => self.has_work().then_some(Question::Quit),
+            Transition::FinishZoom => zoom_work.then_some(Question::FinishZoom),
+            Transition::Select(Tool::Cursor, _) => zoom_work.then_some(Question::Pause),
+            Transition::Select(_, m) | Transition::DropBar(m, _, _) => {
+                (zoom_work && self.monitor != m).then_some(Question::MoveScreen)
+            }
+        }
+    }
+    pub fn request_stop(&mut self, quit: bool) -> Result<()> {
+        self.request(if quit {
+            Transition::Quit
+        } else {
+            Transition::Stop
+        })
+    }
+    pub fn confirming(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn focus_confirmation(&self) {
+        if let Some(pending) = &self.pending {
+            activate(pending.panel.hwnd);
+        }
+    }
+    fn request(&mut self, next: Transition) -> Result<()> {
+        if self.confirming() {
+            self.focus_confirmation();
+            return Ok(());
+        }
+        let Some(question) = self.warning(next) else {
+            return self.apply_transition(next);
+        };
+        if self.holding_space {
+            self.release_space()?;
+        }
+        if self.board.dragging() || self.bar_drag.is_some() || self.selection.is_some() {
+            self.cancel_drag()?;
+            self.paint_layer()?;
+        }
+        self.close_popup()?;
+        let focus = unsafe { GetForegroundWindow() };
+        let panel = match Popup::new(
+            self.bar,
+            Page::Ask(question),
+            &self.toolbar,
+            self.monitor,
+            &self.view(),
+        ) {
+            Ok(panel) => panel,
+            Err(err) => {
+                alert(&format!("확인창을 열지 못해 작업을 취소했습니다.\n{err}"));
+                return Ok(());
+            }
+        };
+        self.pending = Some(Pending { next, panel, focus });
+        self.focus_confirmation();
+        Ok(())
+    }
+    fn apply_transition(&mut self, next: Transition) -> Result<()> {
+        match next {
+            Transition::Stop => self.finished = true,
+            Transition::Quit => unsafe { PostQuitMessage(0) },
+            Transition::FinishZoom => {
+                self.leave_zoom();
+                self.select(self.tool)?;
+            }
+            Transition::Select(tool, target) => self.apply_selection(tool, target)?,
+            Transition::DropBar(target, point, offset) => {
+                self.switch_monitor(target)?;
+                self.toolbar.place(point, offset, target.work);
+                self.paint_layer()?;
+                self.paint_bar()?;
+            }
+        }
+        Ok(())
+    }
+    fn answer(&mut self, button: Button) -> Result<()> {
+        let Some(Pending { next, panel, focus }) = self.pending.take() else {
+            return Ok(());
+        };
+        drop(panel);
+        activate(focus);
+        if button == Button::SaveAndLeave {
+            self.commit_text()?;
+            let saved = self.save_zoom();
+            self.paint_layer()?;
+            match saved {
+                Ok(true) => (),
+                Ok(false) => return Ok(()),
+                Err(err) => {
+                    alert(&format!("확대 화면을 저장하지 못했습니다.\n{err}"));
+                    return Ok(());
+                }
+            }
+        } else if button != Button::Discard {
+            return Ok(());
+        }
+        self.apply_transition(next)
+    }
+    fn prompt_input(&mut self, msg: &MSG) -> Result<bool> {
+        let panel = &self.pending.as_ref().unwrap().panel;
+        match msg.message {
+            WM_KEYDOWN if matches!(VIRTUAL_KEY(msg.wParam.0 as u16), VK_ESCAPE | VK_RETURN) => {
+                self.answer(Button::Cancel)?;
+            }
+            CLOSE_REQUEST if msg.hwnd == panel.hwnd => self.answer(Button::Cancel)?,
+            WM_LBUTTONDOWN | WM_MOUSEMOVE if msg.hwnd == panel.hwnd => {
+                let hit = panel.hit(position(msg.lParam));
+                if msg.message == WM_LBUTTONDOWN {
+                    if let Some(button) = hit {
+                        self.answer(button)?;
+                    }
+                } else if panel.hover != hit {
+                    self.pending.as_mut().unwrap().panel.hover = hit;
+                    self.pending.as_ref().unwrap().panel.paint(&self.view())?;
+                }
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => self.answer(Button::Cancel)?,
+            WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST => (),
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
     pub fn toggle_visibility(&mut self) -> Result<()> {
         if self.hidden {
@@ -294,6 +443,26 @@ impl Session {
     fn ink_scale(&self) -> f32 {
         self.zoom.as_ref().map_or(1., |z| z.view.factor.recip())
     }
+    fn draw_content(&self, g: &Surface, now: Instant) -> Result<()> {
+        if let Some(zoom) = &self.zoom {
+            zoom.view.paint(g);
+            g.ink_transform(Some(&zoom.view));
+        }
+        let draw_ink = || -> Result<()> {
+            for item in self.board.items.iter().chain(&self.board.preview) {
+                g.element(item, 1.)?;
+            }
+            for flash in &self.flashes {
+                g.element(&flash.stroke, flash.opacity(now))?;
+            }
+            Ok(())
+        };
+        let result = draw_ink();
+        if self.zoom.is_some() {
+            g.ink_transform(None);
+        }
+        result
+    }
     fn paint_layer(&self) -> Result<()> {
         self.layer.paint(
             self.ink,
@@ -303,25 +472,8 @@ impl Session {
                 || self.help_open
                 || self.popup.is_some(),
             |g| {
-                if let Some(zoom) = &self.zoom {
-                    zoom.view.paint(g);
-                    g.ink_transform(Some(&zoom.view));
-                }
                 let now = Instant::now();
-                let draw_ink = || -> Result<()> {
-                    for item in self.board.items.iter().chain(&self.board.preview) {
-                        g.element(item, 1.)?;
-                    }
-                    for flash in &self.flashes {
-                        g.element(&flash.stroke, flash.opacity(now))?;
-                    }
-                    Ok(())
-                };
-                let result = draw_ink();
-                if self.zoom.is_some() {
-                    g.ink_transform(None);
-                }
-                result?;
+                self.draw_content(g, now)?;
                 if let Some(selection) = &self.selection {
                     selection.paint(g, self.monitor.scale)?;
                 }
@@ -365,6 +517,8 @@ impl Session {
     }
     fn view(&self) -> View<'_> {
         View {
+            hidden: self.hidden,
+            has_work: self.has_work(),
             mode: self.mode(),
             tool: self.tool,
             side: self.toolbar.side,
@@ -549,6 +703,12 @@ impl Session {
         self.select_on(tool, self.monitor)
     }
     pub fn select_on(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
+        if tool == Tool::Cursor && !self.normal && self.has_work() {
+            return self.request_stop(false);
+        }
+        self.request(Transition::Select(tool, monitor))
+    }
+    fn apply_selection(&mut self, tool: Tool, monitor: Monitor) -> Result<()> {
         self.stop_space();
         self.popup = None;
         self.toolbar.hover = None;
@@ -836,6 +996,23 @@ impl Session {
         }
         Ok(())
     }
+    fn save_picture(&mut self, picture: &Picture) -> Result<Option<std::path::PathBuf>> {
+        let Some(path) = self.storage.save_png(self.ink, picture)? else {
+            return Ok(None);
+        };
+        if let Err(e) = self.storage.remember(path.clone(), true) {
+            alert(&format!(
+                "PNG는 저장했지만 위치를 기억하지 못했습니다.\n{e}"
+            ));
+        }
+        Ok(Some(path))
+    }
+    fn save_zoom(&mut self) -> Result<bool> {
+        self.layer
+            .draw(false, |g| self.draw_content(g, Instant::now()))?;
+        let picture = Picture::from_opaque_layer(&self.layer.bitmap);
+        Ok(self.save_picture(&picture)?.is_some())
+    }
     fn capture(&mut self, region: Option<RECT>, destination: Destination) -> Result<()> {
         self.toolbar.hover = None;
         show(self.bar, false);
@@ -861,17 +1038,12 @@ impl Session {
             } else if destination == Destination::Clipboard {
                 picture.copy_to_clipboard(self.ink)?;
                 self.notify_capture("클립보드에 복사했습니다".into())?;
-            } else if let Some(path) = self.storage.save_png(self.ink, &picture)? {
+            } else if let Some(path) = self.save_picture(&picture)? {
                 if self.storage.quick_save {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.notify_capture(format!("저장 완료  ·  {name}"))?;
                 } else {
                     show_saved_menu = true;
-                }
-                if let Err(e) = self.storage.remember(path, true) {
-                    alert(&format!(
-                        "PNG는 저장했지만 위치를 기억하지 못했습니다.\n{e}"
-                    ));
                 }
             }
             Ok::<(), Error>(())
@@ -901,6 +1073,13 @@ impl Session {
     }
     fn action(&mut self, btn: Button, point: Pt) -> Result<()> {
         use Button::*;
+        if btn == ToolBtn(Tool::Cursor) {
+            return self.select(Tool::Cursor);
+        }
+        if btn == LeaveZoom {
+            self.close_popup()?;
+            return self.request(Transition::FinishZoom);
+        }
         self.commit_text()?;
         if let Menu(page) = btn {
             if self.popup.as_ref().is_some_and(|p| p.page == page) {
@@ -955,16 +1134,14 @@ impl Session {
                 }
                 return Ok(());
             }
-            LeaveZoom => {
-                self.leave_zoom();
-                return self.select(self.tool);
-            }
             _ => (),
         }
         self.cancel_drag()?;
         match btn {
             Menu(_) | Close | Help | QuickSave | Spotlight | LeaveSpot | SpotShape
-            | SpotSize(_) | ZoomBy(_) | LeaveZoom => unreachable!(),
+            | SpotSize(_) | ZoomBy(_) | LeaveZoom | SaveAndLeave | Discard | Cancel => {
+                unreachable!()
+            }
             ToolBtn(tool) | Fixed(tool) => {
                 if tool != Tool::Cursor {
                     self.fixed = matches!(btn, Fixed(_));
@@ -987,10 +1164,8 @@ impl Session {
                 )?;
             }
             Hide => return self.toggle_visibility(),
-            End => {
-                self.finished = true;
-                return Ok(());
-            }
+            // The More menu already shows the scope before these two actions.
+            End => return self.apply_transition(Transition::Stop),
             Folder | Reveal => {
                 if let Err(err) = self.storage.open(btn == Reveal) {
                     alert(&format!("폴더를 열지 못했습니다.\n{err}"))
@@ -1053,10 +1228,7 @@ impl Session {
                     },
                 );
             }
-            Quit => {
-                unsafe { PostQuitMessage(0) };
-                return Ok(());
-            }
+            Quit => return self.apply_transition(Transition::Quit),
         }
         self.paint_layer()?;
         self.paint_bar()
@@ -1109,12 +1281,11 @@ impl Session {
                 self.cancel_drag()?;
                 self.paint_layer()?;
             } else if self.zoom.is_some() {
-                self.leave_zoom();
-                self.select(self.tool)?;
+                self.request(Transition::FinishZoom)?;
             } else if self.normal {
                 self.select(Tool::Cursor)?;
             } else {
-                self.finished = true;
+                self.request_stop(false)?;
             }
             return Ok(());
         }
@@ -1187,6 +1358,10 @@ impl Session {
             if drag.moving || self.toolbar.past_drag_threshold(point, drag.offset) {
                 let target = Monitor::at_point(point)?;
                 if self.monitor != target {
+                    if self.zoom.is_some() {
+                        self.paint_bar()?;
+                        return self.request(Transition::DropBar(target, point, drag.offset));
+                    }
                     self.switch_monitor(target)?;
                     self.paint_layer()?;
                 }
@@ -1264,6 +1439,12 @@ impl Session {
     }
     pub fn process(&mut self, msg: &MSG) -> Result<bool> {
         let (hwnd, kind, key) = (msg.hwnd, msg.message, msg.wParam.0 as u16);
+        if self.confirming() && kind != WM_TIMER {
+            return self.prompt_input(msg);
+        }
+        if kind == CLOSE_REQUEST {
+            return self.close_popup().map(|_| true);
+        }
         if self.hidden && kind != WM_TIMER {
             return Ok(false);
         }
@@ -1947,6 +2128,111 @@ mod tests {
     }
 
     #[test]
+    fn stop_checks_all_screens_history_and_the_live_editor() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestStop"), None)?;
+        let bar = window(w!("YeogiPen.TestStopBar"), Some(ink))?;
+        let a = monitor(-1800, 0, 900, 600, 1.);
+        let b = monitor(-900, 0, 900, 600, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Quick, a)?;
+        let p = Pt::new(120., 130.);
+        s.begin(p)?;
+        s.release(p)?;
+        assert_eq!(s.warning(Transition::Stop), None);
+        s.normal = true;
+        s.tool = Tool::Text;
+        s.begin(p)?;
+        let editor = s.editor.as_ref().unwrap().hwnd;
+        unsafe {
+            SetWindowTextW(editor, w!("한글 입력"))?;
+        }
+        s.request_stop(true)?;
+        assert_eq!(
+            s.pending.as_ref().unwrap().panel.page,
+            Page::Ask(Question::Quit)
+        );
+        s.process(&MSG {
+            hwnd: editor,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_ESCAPE.0 as usize),
+            ..Default::default()
+        })?;
+        assert!(s.editor.as_ref().unwrap().has_text() && !s.confirming());
+        s.commit_text()?;
+        s.board.clear();
+        assert!(s.has_work());
+        s.board.undo();
+        s.board.undo();
+        assert!(s.board.items.is_empty() && s.board.can_redo());
+        s.switch_monitor(b)?;
+        s.toggle_visibility()?;
+        s.request_stop(false)?;
+        assert!(s.confirming() && !s.finished);
+        s.answer(Button::Cancel)?;
+        assert!(s.hidden && !s.finished && !s.confirming());
+        s.switch_monitor(a)?;
+        s.board.redo();
+        assert_eq!(s.board.items.len(), 1);
+        s.request_stop(false)?;
+        s.answer(Button::Discard)?;
+        assert!(s.finished);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_save_only_moves_after_a_successful_write() -> Result<()> {
+        use std::fs;
+        let ink = window(w!("YeogiPen.TestZoomSave"), None)?;
+        let bar = window(w!("YeogiPen.TestZoomSaveBar"), Some(ink))?;
+        let a = monitor(-1800, 0, 900, 600, 1.);
+        let b = monitor(-900, 0, 900, 600, 1.5);
+        let mut s = Session::new(ink, bar, Tool::Pen, a)?;
+        let p = Pt::new(120., 130.);
+        s.board.add_text(p, "원본", 24., 0, p);
+        s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[32; 18])?);
+        assert_eq!(s.warning(Transition::FinishZoom), None);
+        assert_eq!(s.warning(Transition::Stop), Some(Question::Stop));
+        s.begin(p)?;
+        s.release(p)?;
+        s.toggle_pause()?;
+        assert_eq!(
+            s.pending.as_ref().unwrap().panel.page,
+            Page::Ask(Question::Pause)
+        );
+        s.answer(Button::Cancel)?;
+        let root = std::env::temp_dir().join(format!("yeogipen-zoom-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("capture.txt");
+        s.storage = capture::Storage::read(Some(config.clone()));
+        s.storage.folder = config.clone();
+        fs::write(&config, "폴더가 아닌 파일").unwrap();
+        s.storage.quick_save = true;
+        assert!(s.save_zoom().is_err());
+        assert!(s.zoom.is_some() && s.board.can_undo() && s.on_monitor(a));
+        s.storage.folder = root.clone();
+        s.capture_notice = Some("이 메시지는 저장에서 제외".into());
+        s.select_on(Tool::Pen, b)?;
+        assert!(s.confirming() && s.on_monitor(a));
+        s.answer(Button::SaveAndLeave)?;
+        assert!(!s.confirming() && s.zoom.is_none() && s.on_monitor(b));
+        let file = s.storage.recent.as_ref().unwrap();
+        let mut image = png::Decoder::new(std::io::Cursor::new(fs::read(file).unwrap()))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; image.output_buffer_size().unwrap()];
+        image.next_frame(&mut pixels).unwrap();
+        assert!(pixels[..900 * 90 * 3].iter().all(|&c| c == 32));
+        assert!(pixels[(900 * 130 + 120) * 3] > 150);
+        fs::remove_file(file).unwrap();
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(root).unwrap();
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
     fn zoom_ink_tracks_pixels_and_keeps_history_separate() -> Result<()> {
         let ink = window(w!("YeogiPen.TestZoomDraw"), None)?;
         let bar = window(w!("YeogiPen.TestZoomDrawBar"), Some(ink))?;
@@ -1987,6 +2273,11 @@ mod tests {
         s.key(VK_ESCAPE.0)?;
         assert!(s.zoom.is_some() && !s.board.dragging());
         s.key(VK_ESCAPE.0)?;
+        assert!(s.confirming() && s.zoom.is_some());
+        s.answer(Button::Cancel)?;
+        assert_eq!(s.zoom.as_ref().unwrap().view.factor, 1.2);
+        s.action(Button::LeaveZoom, Pt::default())?;
+        s.answer(Button::Discard)?;
         assert_eq!(s.tool, Tool::Marker);
         assert!(!s.heavy && s.zoom.is_none() && s.board.items[0].color == COLORS[2]);
         s.enter_zoom(make_view(&s)?);

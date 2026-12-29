@@ -142,6 +142,14 @@ pub struct Board {
     redo: Vec<Snapshot>,
 }
 impl Board {
+    pub fn has_work(&self) -> bool {
+        !self.items.is_empty()
+            || self.can_undo()
+            || self.can_redo()
+            || self.drag.as_ref().is_some_and(|g| {
+                g.tool != Tool::Quick && (!g.before.is_empty() || self.preview.is_some())
+            })
+    }
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }

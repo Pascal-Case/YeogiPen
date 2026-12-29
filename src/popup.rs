@@ -51,6 +51,8 @@ fn choices(page: Page, mode: Mode, recent: bool) -> Vec<Button> {
             Menu(Confirm),
         ],
         Confirm => vec![Menu(Camera), End, Quit],
+        Ask(q) if q.zoom() => vec![SaveAndLeave, Discard, Cancel],
+        Ask(_) => vec![Cancel, Discard],
         Light => {
             let mut v = vec![SpotShape, SpotSize(1), SpotSize(-1)];
             if mode.spot {
@@ -91,6 +93,8 @@ pub struct Popup {
     scale: f32,
 }
 pub struct View<'a> {
+    pub hidden: bool,
+    pub has_work: bool,
     pub storage: &'a Storage,
     pub mode: Mode,
     pub side: Side,
@@ -100,11 +104,15 @@ pub struct View<'a> {
     pub board: &'a Board,
 }
 fn rows(page: Page, mode: Mode, recent: bool) -> (Vec<Item>, f32) {
-    let mut items = vec![Item::new(Close, 257., 6., 70., 36.)];
+    let mut items = if matches!(page, Page::Ask(_)) {
+        vec![]
+    } else {
+        vec![Item::new(Close, 257., 6., 70., 36.)]
+    };
     let mut y = match page {
         Page::Camera => 273.,
         Page::Saved => 90.,
-        Page::Confirm => 85.,
+        Page::Confirm | Page::Ask(_) => 85.,
         _ => 48.,
     };
     if page == Page::Camera {
@@ -153,7 +161,13 @@ impl Popup {
             x: anchor.right,
             y: anchor.top,
         });
-        let (x, y) = if bar.side == Side::Bottom {
+        let prompt = matches!(page, Page::Ask(_));
+        let (x, y) = if prompt {
+            (
+                (work.left + work.right - size.cx) / 2,
+                (work.top + work.bottom - size.cy) / 2,
+            )
+        } else if bar.side == Side::Bottom {
             let above = anchor.top - size.cy - gap;
             let below = anchor.bottom + gap;
             let y = if above >= work.top
@@ -183,7 +197,12 @@ impl Popup {
             y: y.clamp(work.top, (work.bottom - size.cy).max(work.top)),
         };
         let surface = Surface::new(size)?;
-        let hwnd = window(w!("YeogiPen.Panel"), Some(owner))?;
+        // A hidden session has no visible owner to receive Escape.
+        let hwnd = if prompt {
+            window(crate::native::PROMPT_CLASS, None)?
+        } else {
+            window(w!("YeogiPen.Panel"), Some(owner))?
+        };
         let panel = Self {
             hwnd,
             page,
@@ -289,7 +308,11 @@ impl Popup {
                         g.label(&label, 14. * s * (300. * s / width).min(1.), at(167., 62.))?;
                     }
                 }
-                Page::Confirm => left("모든 모니터의 필기가 지워집니다.", 17., 57., 14.)?,
+                Page::Ask(q) if q.zoom() => left("확대 필기가 지워집니다.", 17., 57., 14.)?,
+                Page::Confirm if !view.has_work => left("지울 필기가 없습니다.", 17., 57., 14.)?,
+                Page::Ask(_) | Page::Confirm => {
+                    left("모든 화면의 필기가 지워집니다.", 17., 57., 14.)?
+                }
                 _ => {}
             }
             for item in &self.items {
@@ -297,7 +320,8 @@ impl Popup {
                 let r = item.bounds;
                 let x = (r.left + r.right) / 2.;
                 let y = (r.top + r.bottom) / 2.;
-                let selected = b.selected(view.tool, view.mode, view.color)
+                let selected = b == Cancel
+                    || b.selected(view.tool, view.mode, view.color)
                     || b == Position(view.side)
                     || b == Size && view.heavy;
                 let capture = matches!(b, Capture | SaveArea | Copy | CopyArea);
@@ -334,7 +358,7 @@ impl Popup {
                     0x8594a8
                 } else if selected || hover || b == Close {
                     MINT
-                } else if matches!(b, Quit | End) {
+                } else if matches!(b, Quit | End | Discard) {
                     0xff928d
                 } else {
                     FG
@@ -387,6 +411,20 @@ impl Popup {
                 } else if has_icon {
                     icon(g, at(31., y), s, b);
                 }
+                let name = match (self.page, b) {
+                    (Page::Ask(Question::Stop), Discard) => "필기 중지",
+                    (Page::Ask(Question::Quit), Discard) => "앱 종료",
+                    (Page::Ask(Question::Stop | Question::Quit), Cancel)
+                        if !view.hidden && view.tool != Cursor =>
+                    {
+                        "계속 필기"
+                    }
+                    (Page::Ask(Question::Pause), SaveAndLeave) => "저장하고 일시정지",
+                    (Page::Ask(Question::Pause), Discard) => "저장 없이 일시정지",
+                    (Page::Ask(Question::MoveScreen), SaveAndLeave) => "저장하고 모니터 이동",
+                    (Page::Ask(Question::MoveScreen), Discard) => "저장 없이 모니터 이동",
+                    _ => name,
+                };
                 let name = match b {
                     Reveal if self.page == Page::Camera => "최근 파일을 폴더에서 보기",
                     SpotShape if view.mode.rectangular => "원형으로 변경",
@@ -396,7 +434,7 @@ impl Popup {
                     _ => name,
                 };
                 left(name, if has_icon { 54. } else { 23. }, y, 14.)?;
-                if selected {
+                if selected && b != Cancel {
                     g.label("✓", 15. * s, at(209., y))?;
                 }
                 let key = if matches!(b, Menu(_)) { "›" } else { key };

@@ -25,9 +25,32 @@ pub enum Page {
     More,
     Layout,
     Confirm,
+    Ask(Question),
     Saved,
     Light,
     Zoom,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    Stop,
+    Quit,
+    FinishZoom,
+    Pause,
+    MoveScreen,
+}
+impl Question {
+    pub fn zoom(self) -> bool {
+        !matches!(self, Self::Stop | Self::Quit)
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Stop => "필기를 중지할까요?",
+            Self::Quit => "앱을 종료할까요?",
+            Self::FinishZoom => "확대를 끝낼까요?",
+            Self::Pause => "일시정지할까요?",
+            Self::MoveScreen => "모니터를 옮길까요?",
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Button {
@@ -64,6 +87,9 @@ pub enum Button {
     Magnify,
     ZoomBy(i32),
     LeaveZoom,
+    Discard,
+    SaveAndLeave,
+    Cancel,
     LeaveSpot,
 }
 use Button::*;
@@ -167,6 +193,9 @@ impl Button {
             Magnify => ("영역 확대", "Z"),
             ZoomBy(n) => (if n > 0 { "확대" } else { "축소" }, "휠"),
             LeaveZoom => ("확대 끝내기", "Esc"),
+            Discard => ("저장 없이 끝내기", ""),
+            SaveAndLeave => ("저장하고 확대 끝내기", ""),
+            Cancel => ("취소", "Esc"),
             LeaveSpot => ("스포트라이트 끄기", "Esc"),
             Position(side) => (
                 match side {
@@ -188,6 +217,7 @@ impl Button {
                     Page::More => "더보기",
                     Page::Layout => "도구 막대 배치",
                     Page::Confirm => "필기 중지·앱 종료…",
+                    Page::Ask(q) => q.title(),
                     Page::Saved => "PNG 저장 완료",
                     Page::Light => "스포트라이트 설정",
                     Page::Zoom => "확대 조절",
