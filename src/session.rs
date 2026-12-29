@@ -1,5 +1,5 @@
 use crate::{
-    board::{Board, COLORS, Element, PageTurn, Pages, Pt, Tool},
+    board::{Board, COLORS, Element, PageTurn, Pages, Pt, Shape, Tool},
     capture::{self, Destination, Picture},
     cursor::Pointer,
     native::*,
@@ -271,7 +271,10 @@ impl Session {
         if self.holding_space {
             self.release_space()?;
         }
-        if self.pages.current.dragging() || self.bar_drag.is_some() || self.selection.is_some() {
+        if self.selection.is_some() {
+            // Restore click-through when an area selection was started from pause.
+            self.end_selection(None)?;
+        } else if self.pages.current.dragging() || self.bar_drag.is_some() {
             self.cancel_drag()?;
             self.paint_layer()?;
         }
@@ -445,20 +448,34 @@ impl Session {
     fn ink_scale(&self) -> f32 {
         self.zoom.as_ref().map_or(1., |z| z.view.factor.recip())
     }
-    fn draw_content(&self, g: &Surface, now: Instant) -> Result<()> {
+    fn draw_content(&self, g: &Surface, now: Instant, editing: bool) -> Result<()> {
         if let Some(zoom) = &self.zoom {
             zoom.view.paint(g);
             g.ink_transform(Some(&zoom.view));
         }
         let draw_ink = || -> Result<()> {
-            for item in self
+            let editing_text = self.editor.as_ref().and_then(|editor| editor.target);
+            for (index, item) in self
                 .pages
                 .current
                 .items
                 .iter()
                 .chain(&self.pages.current.preview)
+                .enumerate()
             {
+                if editing && editing_text == Some(index) {
+                    continue;
+                }
                 g.element(item, 1.)?;
+                if editing
+                    && self.tool == Tool::Move
+                    && self.selection.is_none()
+                    && !self.holding_space
+                    && self.spotlight.is_none()
+                    && let Some(points) = item.handles()
+                {
+                    g.handles(points, self.monitor.scale * self.ink_scale());
+                }
             }
             for flash in &self.flashes {
                 g.element(&flash.stroke, flash.opacity(now))?;
@@ -481,7 +498,7 @@ impl Session {
                 || self.popup.is_some(),
             |g| {
                 let now = Instant::now();
-                self.draw_content(g, now)?;
+                self.draw_content(g, now, true)?;
                 if let Some(selection) = &self.selection {
                     selection.paint(g, self.monitor.scale)?;
                 }
@@ -679,27 +696,31 @@ impl Session {
     fn commit_text(&mut self) -> Result<()> {
         if let Some(editor) = self.editor.take() {
             let (text, extent) = editor.content(&self.layer)?;
-            let gap = editor.size * 0.3;
-            let origin = Pt::new(
-                editor
-                    .origin
-                    .X
-                    .min(self.monitor.size.cx as f32 - extent.X - gap)
-                    .max(gap),
-                editor
-                    .origin
-                    .Y
-                    .min(self.monitor.size.cy as f32 - extent.Y - gap)
-                    .max(gap),
-            );
             let scale = self.ink_scale();
-            self.pages.current.add_text(
-                self.ink_point(origin),
-                &text,
-                editor.size * scale,
-                editor.color,
-                extent * scale,
-            );
+            if let Some(index) = editor.target {
+                self.pages.current.edit_text(index, &text, extent * scale);
+            } else {
+                let gap = editor.size * 0.3;
+                let origin = Pt::new(
+                    editor
+                        .origin
+                        .X
+                        .min(self.monitor.size.cx as f32 - extent.X - gap)
+                        .max(gap),
+                    editor
+                        .origin
+                        .Y
+                        .min(self.monitor.size.cy as f32 - extent.Y - gap)
+                        .max(gap),
+                );
+                self.pages.current.add_text(
+                    self.ink_point(origin),
+                    &text,
+                    editor.size * scale,
+                    editor.color,
+                    extent * scale,
+                );
+            }
             drop(editor);
             activate(self.ink);
             self.paint_layer()?;
@@ -783,13 +804,34 @@ impl Session {
         }
         let color = COLORS[self.color];
         if self.tool == Tool::Text {
-            self.editor = Some(Editor::new(
-                self.ink,
-                point,
-                &self.monitor,
-                self.width(),
-                color,
-            )?);
+            let scale = self.ink_scale();
+            let board = &self.pages.current;
+            self.editor = Some(
+                if let Some(index) =
+                    board.text_at(self.ink_point(point), self.monitor.scale * scale)
+                {
+                    let item = &board.items[index];
+                    let Shape::Text { value, .. } = &item.shape else {
+                        unreachable!()
+                    };
+                    let origin = self
+                        .zoom
+                        .as_ref()
+                        .map_or(item.offset, |z| z.view.origin + item.offset * z.view.factor);
+                    let mut editor = Editor::new(
+                        self.ink,
+                        origin,
+                        &self.monitor,
+                        item.size / scale,
+                        item.color,
+                    )?;
+                    editor.prefill(index, value)?;
+                    editor
+                } else {
+                    Editor::new(self.ink, point, &self.monitor, self.width(), color)?
+                },
+            );
+            self.paint_layer()?;
         } else {
             let scale = self.ink_scale();
             self.pages.current.begin(
@@ -1039,14 +1081,18 @@ impl Session {
         }
         Ok(Some(path))
     }
-    fn save_zoom(&mut self) -> Result<bool> {
+    fn draw_capture(&self) -> Result<()> {
         self.layer
-            .draw(false, |g| self.draw_content(g, Instant::now()))?;
+            .draw(false, |g| self.draw_content(g, Instant::now(), false))
+    }
+    fn save_zoom(&mut self) -> Result<bool> {
+        self.draw_capture()?;
         let picture = Picture::from_opaque_layer(&self.layer.bitmap);
         Ok(self.save_picture(&picture)?.is_some())
     }
     fn capture(&mut self, region: Option<RECT>, destination: Destination) -> Result<()> {
         self.toolbar.hover = None;
+        self.draw_capture()?;
         show(self.bar, false);
         let picture = if self.zoom.is_some() {
             Ok(Picture::from_opaque_layer(&self.layer.bitmap))
@@ -1091,6 +1137,7 @@ impl Session {
             };
             alert(&format!("{message}\n{e}"));
         }
+        self.paint_layer()?;
         show(self.bar, self.normal);
         if self.tool == Tool::Cursor {
             self.return_to_desktop()?;
@@ -1253,7 +1300,6 @@ impl Session {
             }
             Capture | Copy => {
                 self.notice = None;
-                self.paint_layer()?;
                 return self.capture(
                     None,
                     if btn == Capture {
@@ -1287,6 +1333,9 @@ impl Session {
             return Ok(());
         }
         self.holding_space = true;
+        if self.tool == Tool::Move {
+            self.paint_layer()?;
+        }
         self.toolbar.hover = None;
         set_passthrough(self.ink, true)?;
         self.refresh_cursor()?;
@@ -1512,19 +1561,19 @@ impl Session {
                 _ => {}
             }
         }
-        if self.editor.as_ref().is_some_and(|edit| edit.hwnd == hwnd) {
-            if kind == WM_KEYDOWN && key == VK_ESCAPE.0 {
+        if let Some(edit) = self.editor.as_ref().filter(|edit| edit.hwnd == hwnd) {
+            if (kind == WM_KEYDOWN && key == VK_ESCAPE.0)
+                || (kind == WM_SYSKEYDOWN && key == VK_F4.0)
+            {
                 self.editor = None;
                 activate(self.ink);
+                self.paint_layer()?;
                 return Ok(true);
             }
             if kind == WM_KEYDOWN && key == VK_RETURN.0 && !key_down(VK_SHIFT) {
-                self.commit_text()?;
-                return Ok(true);
-            }
-            if kind == WM_SYSKEYDOWN && key == VK_F4.0 {
-                self.editor = None;
-                activate(self.ink);
+                if msg.lParam.0 & (1 << 30) == 0 && !edit.composition(true) {
+                    self.commit_text()?;
+                }
                 return Ok(true);
             }
             return Ok(false);
@@ -2181,6 +2230,92 @@ mod tests {
     }
 
     #[test]
+    fn reedit_korean_text_preserves_style_and_anchor_in_zoom() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestEditText"), None)?;
+        let bar = window(w!("YeogiPen.TestEditTextBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Text, monitor(-900, 0, 900, 600, 1.))?;
+        s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[0; 18])?);
+        let p = Pt::new(100., 100.);
+        s.pages.current.add_text(
+            p,
+            "5만 원 초과\n무료 배송",
+            26.,
+            COLORS[1],
+            Pt::new(200., 80.),
+        );
+        s.zoom.as_mut().unwrap().view.wheel(1., Pt::default());
+        let click = Pt::new(130., 130.);
+        let press = |hwnd, key: VIRTUAL_KEY| MSG {
+            hwnd,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(key.0 as usize),
+            ..Default::default()
+        };
+        s.begin(click)?;
+        let edit = s.editor.as_ref().unwrap();
+        assert_eq!(edit.target, Some(0));
+        assert_eq!(edit.content(&s.layer)?.0, "5만 원 초과\n무료 배송");
+        assert_eq!(edit.origin, Pt::new(120., 120.));
+        let hwnd = edit.hwnd;
+        unsafe {
+            SetWindowTextW(hwnd, w!("취소할 글"))?;
+        }
+        s.process(&press(hwnd, VK_ESCAPE))?;
+        assert!(s.editor.is_none());
+        s.begin(click)?;
+        let hwnd = s.editor.as_ref().unwrap().hwnd;
+        s.process(&press(hwnd, VK_RETURN))?;
+        s.begin(click)?;
+        let hwnd = s.editor.as_ref().unwrap().hwnd;
+        unsafe {
+            SetWindowTextW(hwnd, w!("5만 원 이상\r\n무료 배송"))?;
+        }
+        s.process(&press(hwnd, VK_RETURN))?;
+        assert_eq!(s.pages.current.items.len(), 1);
+        let el = &s.pages.current.items[0];
+        assert_eq!((el.offset, el.color, el.size), (p, COLORS[1], 26.));
+        assert!(matches!(&el.shape, Shape::Text{value,..} if &**value=="5만 원 이상\n무료 배송"));
+        s.pages.current.undo();
+        assert!(
+            matches!(&s.pages.current.items[0].shape, Shape::Text{value,..} if &**value=="5만 원 초과\n무료 배송")
+        );
+        s.pages.current.undo();
+        assert!(s.pages.current.items.is_empty());
+        s.begin(click)?;
+        assert!(s.editor.as_ref().unwrap().target.is_none());
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+    #[test]
+    fn handles_and_page_notices_are_absent_from_both_capture_layers() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestHandles"), None)?;
+        let bar = window(w!("YeogiPen.TestHandlesBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Move, monitor(-900, 0, 900, 600, 1.))?;
+        for zoom in [false, true] {
+            if zoom {
+                s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[0; 18])?);
+                s.zoom.as_mut().unwrap().view.wheel(1., Pt::default());
+            }
+            s.pages
+                .current
+                .begin(Tool::Line, Pt::new(100., 100.), COLORS[0], 4., 1.);
+            s.pages.current.finish(Pt::new(300., 100.));
+            s.notice = Some("필기 페이지  1/2".into());
+            s.paint_layer()?;
+            let center = if zoom { 120 } else { 100 };
+            let green = |x, y| s.layer.bitmap.pixels()[(900usize * y + x) * 4 + 1];
+            assert!(green(center, center) > 200);
+            s.draw_capture()?;
+            assert!(green(center, center) < 120);
+            assert_eq!(green(450, 40), 0);
+            assert!(s.layer.bitmap.pixels()[(900 * center + center) * 4 + 2] > 180);
+        }
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+    #[test]
     fn independent_pages_round_trip_on_two_displays() -> Result<()> {
         let left = monitor(-900, 0, 900, 600, 1.);
         let right = monitor(0, 0, 1000, 700, 1.5);
@@ -2299,6 +2434,27 @@ mod tests {
         s.process(&key(VK_PRIOR))?;
         assert_eq!(s.pages.position(), (2, 2));
         unsafe { SetKeyboardState(&old)? };
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_stop_restores_paused_input_after_area_selection() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestStopSelection"), None)?;
+        let bar = window(w!("YeogiPen.TestStopSelectionBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Pen, monitor(-900, 0, 900, 600, 1.))?;
+        s.pages
+            .current
+            .add_text(Pt::new(60., 60.), "첫 풀이", 24., 0, Pt::new(110., 32.));
+        s.toggle_pause()?;
+        s.start_selection(Destination::Clipboard)?;
+        s.request_stop(false)?;
+        s.answer(Button::Cancel)?;
+        assert_eq!(s.tool, Tool::Cursor);
+        assert!(s.selection.is_none() && !s.finished && s.pages.current.has_work());
+        let style = unsafe { GetWindowLongPtrW(ink, GWL_EXSTYLE) };
+        assert_ne!(style & WS_EX_TRANSPARENT.0 as isize, 0);
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())

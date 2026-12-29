@@ -480,6 +480,15 @@ impl Surface {
         self.color(contrast, 1.);
         self.label(&label, font * (diameter * 0.74 / width).min(1.), center)
     }
+    pub fn handles(&self, [start, end]: [Pt; 2], scale: f32) {
+        let radius = (5.5 * scale).min((start - end).length() / 3.);
+        for p in [start, end] {
+            self.color(0x101a29, 1.);
+            self.disk(p, radius);
+            self.color(0x82f2d0, 1.);
+            self.disk(p, radius * 0.68);
+        }
+    }
     pub fn element(&self, el: &Element, opacity: f32) -> Result<()> {
         let o = el.offset;
         let size = el.size;

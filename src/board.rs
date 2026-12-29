@@ -56,6 +56,27 @@ fn near(p: Pt, a: Pt, b: Pt, radius: f32) -> bool {
 }
 
 impl Element {
+    pub fn handles(&self) -> Option<[Pt; 2]> {
+        match self.shape {
+            Shape::Line(a, b) | Shape::Arrow(a, b) if !self.marker => {
+                Some([a + self.offset, b + self.offset])
+            }
+            _ => None,
+        }
+    }
+    fn grab(&self, p: Pt, scale: f32) -> Option<Grab> {
+        if let Some([a, b]) = self.handles() {
+            // Leave a draggable body between the two grips, even on short lines.
+            let radius = (7. * scale).min((a - b).length() / 3.);
+            if (p - a).length() <= radius {
+                return Some(Grab::Start);
+            }
+            if (p - b).length() <= radius {
+                return Some(Grab::End);
+            }
+        }
+        self.hit(p, 5. * scale).then_some(Grab::Body)
+    }
     pub fn hit(&self, point: Pt, slack: f32) -> bool {
         let p = point - self.offset;
         let r = self.size * 0.5 + slack;
@@ -94,11 +115,17 @@ impl Element {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Grab {
+    Start,
+    End,
+    Body,
+}
 struct Gesture {
     before: Vec<Element>,
     start: Pt,
     previous: Pt,
-    index: Option<usize>,
+    moving: Option<(usize, Grab)>,
     tool: Tool,
     scale: f32,
     constrained: bool,
@@ -268,8 +295,23 @@ impl Board {
             marker: false,
         });
     }
-    fn pick(&self, p: Pt, scale: f32) -> Option<usize> {
-        self.items.iter().rposition(|s| s.hit(p, 5. * scale))
+    pub fn text_at(&self, point: Pt, scale: f32) -> Option<usize> {
+        self.items.iter().rposition(|item| {
+            matches!(item.shape, Shape::Text { .. }) && item.hit(point, 5. * scale)
+        })
+    }
+    pub fn edit_text(&mut self, index: usize, text: &str, extent: Pt) {
+        let Some(Shape::Text { value, .. }) = self.items.get(index).map(|e| &e.shape) else {
+            return;
+        };
+        if text.trim().is_empty() || text == value.as_ref() {
+            return;
+        }
+        self.remember(self.items.clone());
+        self.items[index].shape = Shape::Text {
+            value: text.into(),
+            extent,
+        };
     }
     pub fn begin(&mut self, tool: Tool, p: Pt, color: u32, size: f32, scale: f32) {
         self.cancel();
@@ -286,11 +328,16 @@ impl Board {
             return;
         }
         let before = self.items.clone();
-        let mut index = None;
+        let mut moving = None;
         match tool {
             Tool::Move => {
-                index = self.pick(p, scale);
-                if index.is_none() {
+                moving = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, item)| item.grab(p, scale).map(|grab| (i, grab)));
+                if moving.is_none() {
                     return;
                 }
             }
@@ -316,7 +363,7 @@ impl Board {
             before,
             start: p,
             previous: p,
-            index,
+            moving,
             tool,
             scale,
             constrained: false,
@@ -326,7 +373,9 @@ impl Board {
     }
     pub fn constrain(&mut self, held: bool) {
         let Some(g) = &mut self.drag else { return };
-        if self.preview.is_none() || g.constrained == held {
+        if g.constrained == held
+            || (self.preview.is_none() && !matches!(g.moving, Some((_, Grab::Start | Grab::End))))
+        {
             return;
         }
         g.constrained = held;
@@ -361,8 +410,30 @@ impl Board {
                     Shape::Line(g.start, endpoint),
                 ));
             }
-        } else if let Some(i) = g.index {
-            self.items[i].offset = g.before[i].offset + (p - g.start);
+        } else if let Some((i, grab)) = g.moving {
+            let original = &g.before[i];
+            let delta = p - g.start;
+            if grab == Grab::Body {
+                self.items[i].offset = original.offset + delta;
+            } else if let Shape::Line(a, b) | Shape::Arrow(a, b) = original.shape {
+                let (fixed, moving) = if grab == Grab::Start { (b, a) } else { (a, b) };
+                let mut end = moving + delta;
+                if g.constrained && p != g.start {
+                    end = constrained_end(Tool::Line, fixed, end);
+                }
+                if (end - fixed).length() < 2. * g.scale {
+                    end = moving;
+                }
+                let (a, b) = if grab == Grab::Start {
+                    (end, fixed)
+                } else {
+                    (fixed, end)
+                };
+                self.items[i].shape = match original.shape {
+                    Shape::Arrow(..) => Shape::Arrow(a, b),
+                    _ => Shape::Line(a, b),
+                };
+            }
         } else {
             let delta = p - g.previous;
             let steps = ((delta.length() / (5. * g.scale)).ceil() as u32).max(1);
@@ -403,7 +474,11 @@ impl Board {
             }
             self.items.push(el);
         }
-        if self.items.len() != g.before.len() || (g.index.is_some() && g.start != p) {
+        let moved = g.moving.is_some_and(|(i, _)| {
+            self.items[i].offset != g.before[i].offset
+                || self.items[i].handles() != g.before[i].handles()
+        });
+        if self.items.len() != g.before.len() || moved {
             self.remember(g.before);
         }
         None
@@ -586,6 +661,77 @@ mod tests {
         assert!(b.items[1].hit(p(100., 100.), 0.));
         b.redo();
         assert!(!b.items[1].hit(p(100., 100.), 0.));
+    }
+    #[test]
+    fn endpoint_drag_preserves_other_end_and_uses_one_undo() {
+        for tool in [Tool::Line, Tool::Arrow] {
+            let mut b = Board::default();
+            let a = p(100., 150.);
+            let end = p(300., 150.);
+            b.begin(tool, a, 1, 4., 1.);
+            b.finish(end);
+            let delta = p(40., 20.);
+            b.begin(Tool::Move, p(200., 150.), 0, 4., 1.);
+            b.finish(p(200., 150.) + delta);
+            let (a, end) = (a + delta, end + delta);
+            assert_eq!(b.items[0].handles(), Some([a, end]));
+            let grip = p(2., 1.);
+            b.begin(Tool::Move, end + grip, 0, 4., 1.);
+            let moved = p(350., 205.);
+            b.update(moved + grip);
+            b.constrain(true);
+            assert_eq!(b.items[0].handles(), Some([a, p(350., 170.)]));
+            b.constrain(false);
+            assert_eq!(b.items[0].handles(), Some([a, moved]));
+            b.finish(moved + grip);
+            b.undo();
+            assert_eq!(b.items[0].handles(), Some([a, end]));
+            b.redo();
+            b.begin(Tool::Move, a, 0, 4., 1.);
+            b.finish(p(80., 100.));
+            assert_eq!(b.items[0].handles(), Some([p(80., 100.), moved]));
+            assert_eq!(
+                matches!(b.items[0].shape, Shape::Arrow(..)),
+                tool == Tool::Arrow
+            );
+            b.begin(Tool::Move, moved, 0, 4., 1.);
+            b.finish(p(80., 100.));
+            b.undo();
+            assert_eq!(b.items[0].handles(), Some([a, moved]));
+        }
+    }
+    #[test]
+    fn endpoint_grips_respect_overlays_and_straight_highlighter_strokes() {
+        let mut b = Board::default();
+        line(&mut b, Tool::Arrow);
+        let start = p(100., 100.);
+        b.begin(Tool::Marker, start, 1, 18., 1.);
+        b.constrain(true);
+        b.finish(p(300., 100.));
+        assert_eq!(b.items[1].handles(), None);
+        b.begin(Tool::Move, start, 0, 0., 1.);
+        b.finish(p(100., 150.));
+        assert_eq!(b.items[1].offset, p(0., 50.));
+        assert_eq!(b.items[0].handles(), Some([start, p(200., 200.)]));
+    }
+    #[test]
+    fn editing_only_the_top_text_preserves_redo_on_empty_or_unchanged_input() {
+        let mut b = Board::default();
+        let a = p(120., 40.);
+        let extent = p(100., 30.);
+        b.add_text(a, "아래", 24., 7, extent);
+        b.add_text(a, "위", 36., 8, extent);
+        assert_eq!(b.text_at(a, 1.), Some(1));
+        b.edit_text(1, "위\n수정", extent * 2.);
+        b.undo();
+        b.edit_text(1, "위", extent * 2.);
+        b.edit_text(1, "  ", extent);
+        assert!(b.can_redo());
+        b.redo();
+        assert!(
+            matches!(&b.items[1].shape, Shape::Text{value,extent: size} if &**value=="위\n수정" && *size==extent*2.)
+        );
+        assert!(matches!(&b.items[0].shape, Shape::Text{value,..} if &**value=="아래"));
     }
     #[test]
     fn undo_is_per_gesture() {

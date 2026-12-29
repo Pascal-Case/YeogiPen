@@ -158,7 +158,7 @@ impl Button {
             ToolBtn(Ellipse) => ("타원", "O"),
             Fixed(Rect) => ("정사각형", "Shift+R"),
             Fixed(_) => ("원", "Shift+O"),
-            ToolBtn(Text) => ("텍스트", "T"),
+            ToolBtn(Text) => ("텍스트 추가·수정", "T"),
             ToolBtn(Number) => ("번호 찍기", "N"),
             ToolBtn(Move) => ("이동", "M"),
             ToolBtn(Eraser) => ("지우개", "E"),
