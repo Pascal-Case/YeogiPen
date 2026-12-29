@@ -42,6 +42,7 @@ fn choices(page: Page, mode: Mode, recent: bool) -> Vec<Button> {
         ],
         More => vec![
             Menu(Tools),
+            Menu(Notebook),
             Menu(Layout),
             Collapse,
             Hide,
@@ -50,7 +51,14 @@ fn choices(page: Page, mode: Mode, recent: bool) -> Vec<Button> {
             Clear,
             Menu(Confirm),
         ],
+        Notebook => vec![
+            Turn(PageTurn::Previous),
+            Turn(PageTurn::Next),
+            Turn(PageTurn::New),
+        ],
         Confirm => vec![Menu(Camera), End, Quit],
+        Ask(q) if q.zoom() => vec![SaveAndLeave, Discard, Cancel],
+        Ask(_) => vec![Cancel, Discard],
         Light => {
             let mut v = vec![SpotShape, SpotSize(1), SpotSize(-1)];
             if mode.spot {
@@ -67,12 +75,14 @@ const ROW_H: f32 = 41.;
 struct Item {
     button: Button,
     bounds: D2D_RECT_F,
+    disabled: bool,
 }
 impl Item {
     fn new(button: Button, x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
             button,
             bounds: rect(x, y, width, height),
+            disabled: false,
         }
     }
     fn contains(&self, p: Pt) -> bool {
@@ -91,20 +101,27 @@ pub struct Popup {
     scale: f32,
 }
 pub struct View<'a> {
+    pub hidden: bool,
+    pub has_work: bool,
     pub storage: &'a Storage,
     pub mode: Mode,
     pub side: Side,
     pub tool: Tool,
     pub color: usize,
     pub heavy: bool,
-    pub board: &'a Board,
+    pub pages: &'a Pages,
 }
 fn rows(page: Page, mode: Mode, recent: bool) -> (Vec<Item>, f32) {
-    let mut items = vec![Item::new(Close, 257., 6., 70., 36.)];
+    let mut items = if matches!(page, Page::Ask(_)) {
+        vec![]
+    } else {
+        vec![Item::new(Close, 257., 6., 70., 36.)]
+    };
     let mut y = match page {
         Page::Camera => 273.,
+        Page::Notebook => 104.,
         Page::Saved => 90.,
-        Page::Confirm => 85.,
+        Page::Confirm | Page::Ask(_) => 85.,
         _ => 48.,
     };
     if page == Page::Camera {
@@ -133,7 +150,18 @@ impl Popup {
         monitor: crate::native::Monitor,
         view: &View<'_>,
     ) -> Result<Self> {
-        let (items, h) = rows(page, view.mode, view.storage.recent.is_some());
+        let (mut items, h) = rows(page, view.mode, view.storage.recent.is_some());
+        for item in &mut items {
+            let board = &view.pages.current;
+            item.disabled = match item.button {
+                Undo => !board.can_undo(),
+                Redo => !board.can_redo(),
+                Clear => board.items.is_empty() && board.next_number() == 1,
+                Menu(Page::Notebook) => view.mode.zoom,
+                Turn(turn) => view.mode.zoom || !view.pages.can_turn(turn),
+                _ => false,
+            };
+        }
         let work = monitor.work;
         let anchor = bar.attach();
         let s = monitor
@@ -153,7 +181,13 @@ impl Popup {
             x: anchor.right,
             y: anchor.top,
         });
-        let (x, y) = if bar.side == Side::Bottom {
+        let prompt = matches!(page, Page::Ask(_));
+        let (x, y) = if prompt {
+            (
+                (work.left + work.right - size.cx) / 2,
+                (work.top + work.bottom - size.cy) / 2,
+            )
+        } else if bar.side == Side::Bottom {
             let above = anchor.top - size.cy - gap;
             let below = anchor.bottom + gap;
             let y = if above >= work.top
@@ -183,7 +217,12 @@ impl Popup {
             y: y.clamp(work.top, (work.bottom - size.cy).max(work.top)),
         };
         let surface = Surface::new(size)?;
-        let hwnd = window(w!("YeogiPen.Panel"), Some(owner))?;
+        // A hidden session has no visible owner to receive Escape.
+        let hwnd = if prompt {
+            window(crate::native::PROMPT_CLASS, None)?
+        } else {
+            window(w!("YeogiPen.Panel"), Some(owner))?
+        };
         let panel = Self {
             hwnd,
             page,
@@ -200,7 +239,7 @@ impl Popup {
     pub fn hit(&self, p: Pt) -> Option<Button> {
         self.items
             .iter()
-            .find(|item| item.contains(p * (1. / self.scale)))
+            .find(|item| !item.disabled && item.contains(p * (1. / self.scale)))
             .map(|i| i.button)
     }
     pub fn paint(&self, view: &View<'_>) -> Result<()> {
@@ -217,7 +256,10 @@ impl Popup {
                 let w = g.measure(txt, font * s, 1000.)?.X;
                 g.label(txt, font * s, at(x, y) + Pt::new(w / 2., 0.))
             };
+            let (current, total) = view.pages.position();
+            let page_count = format!("필기 페이지  {current}/{total}");
             let title = match self.page {
+                Page::Notebook => &page_count,
                 Page::Camera => "화면과 필기 캡처",
                 Page::Confirm => "필기를 끝낼까요?",
                 _ => Menu(self.page).caption().0,
@@ -243,6 +285,10 @@ impl Popup {
                 }
             };
             match self.page {
+                Page::Notebook => {
+                    left("필기만 바뀝니다. 원래 문서나 슬라이드는", 17., 57., 13.)?;
+                    left("직접 맞춰 주세요.", 17., 79., 13.)?;
+                }
                 Page::Camera => {
                     let hint = match self.hover {
                         Some(Capture) if view.storage.quick_save => "현재 화면 PNG 바로 저장",
@@ -289,7 +335,11 @@ impl Popup {
                         g.label(&label, 14. * s * (300. * s / width).min(1.), at(167., 62.))?;
                     }
                 }
-                Page::Confirm => left("모든 모니터의 필기가 지워집니다.", 17., 57., 14.)?,
+                Page::Ask(q) if q.zoom() => left("확대 필기가 지워집니다.", 17., 57., 14.)?,
+                Page::Confirm if !view.has_work => left("지울 필기가 없습니다.", 17., 57., 14.)?,
+                Page::Ask(_) | Page::Confirm => {
+                    left("모든 화면의 필기가 지워집니다.", 17., 57., 14.)?
+                }
                 _ => {}
             }
             for item in &self.items {
@@ -297,16 +347,12 @@ impl Popup {
                 let r = item.bounds;
                 let x = (r.left + r.right) / 2.;
                 let y = (r.top + r.bottom) / 2.;
-                let selected = b.selected(view.tool, view.mode, view.color)
+                let selected = b == Cancel
+                    || b.selected(view.tool, view.mode, view.color)
                     || b == Position(view.side)
                     || b == Size && view.heavy;
                 let capture = matches!(b, Capture | SaveArea | Copy | CopyArea);
-                let disabled = match b {
-                    Undo => !view.board.can_undo(),
-                    Redo => !view.board.can_redo(),
-                    Clear => view.board.items.is_empty() && view.board.next_number() == 1,
-                    _ => false,
-                };
+                let disabled = item.disabled;
                 let hover = !disabled && self.hover == Some(b);
                 if hover || selected || capture {
                     g.color(
@@ -334,7 +380,7 @@ impl Popup {
                     0x8594a8
                 } else if selected || hover || b == Close {
                     MINT
-                } else if matches!(b, Quit | End) {
+                } else if matches!(b, Quit | End | Discard) {
                     0xff928d
                 } else {
                     FG
@@ -387,7 +433,22 @@ impl Popup {
                 } else if has_icon {
                     icon(g, at(31., y), s, b);
                 }
+                let name = match (self.page, b) {
+                    (Page::Ask(Question::Stop), Discard) => "필기 중지",
+                    (Page::Ask(Question::Quit), Discard) => "앱 종료",
+                    (Page::Ask(Question::Stop | Question::Quit), Cancel)
+                        if !view.hidden && view.tool != Cursor =>
+                    {
+                        "계속 필기"
+                    }
+                    (Page::Ask(Question::Pause), SaveAndLeave) => "저장하고 일시정지",
+                    (Page::Ask(Question::Pause), Discard) => "저장 없이 일시정지",
+                    (Page::Ask(Question::MoveScreen), SaveAndLeave) => "저장하고 모니터 이동",
+                    (Page::Ask(Question::MoveScreen), Discard) => "저장 없이 모니터 이동",
+                    _ => name,
+                };
                 let name = match b {
+                    Menu(Page::Notebook) => &page_count,
                     Reveal if self.page == Page::Camera => "최근 파일을 폴더에서 보기",
                     SpotShape if view.mode.rectangular => "원형으로 변경",
                     SpotShape => "사각형으로 변경",
@@ -396,12 +457,12 @@ impl Popup {
                     _ => name,
                 };
                 left(name, if has_icon { 54. } else { 23. }, y, 14.)?;
-                if selected {
+                if selected && b != Cancel {
                     g.label("✓", 15. * s, at(209., y))?;
                 }
                 let key = if matches!(b, Menu(_)) { "›" } else { key };
                 if !key.is_empty() {
-                    g.color(0xc3d1dd, 1.);
+                    g.color(if disabled { 0x8594a8 } else { 0xc3d1dd }, 1.);
                     let width = g.measure(key, 13. * s, 1000.)?.X;
                     g.label(key, 13. * s, at(309., y) - Pt::new(width / 2., 0.))?;
                 }
