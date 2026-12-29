@@ -131,6 +131,52 @@ struct Snapshot {
     last_number: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTurn {
+    Previous,
+    Next,
+    New,
+}
+
+// The end of each stack is the nearest page. Switching moves the board including
+// its history, never a desktop bitmap or a copy of its strokes.
+#[derive(Default)]
+pub struct Pages {
+    pub current: Board,
+    before: Vec<Board>,
+    after: Vec<Board>,
+}
+impl Pages {
+    pub fn position(&self) -> (usize, usize) {
+        let current = self.before.len() + 1;
+        (current, current + self.after.len())
+    }
+    pub fn has_work(&self) -> bool {
+        self.current.has_work() || self.before.iter().chain(&self.after).any(Board::has_work)
+    }
+    pub fn can_turn(&self, turn: PageTurn) -> bool {
+        match turn {
+            PageTurn::Previous => !self.before.is_empty(),
+            PageTurn::Next => !self.after.is_empty(),
+            PageTurn::New => true,
+        }
+    }
+    pub fn turn(&mut self, turn: PageTurn) -> bool {
+        let (from, to) = match turn {
+            PageTurn::Previous => (&mut self.before, &mut self.after),
+            PageTurn::Next => (&mut self.after, &mut self.before),
+            PageTurn::New => {
+                self.before.push(std::mem::take(&mut self.current));
+                self.before.extend(self.after.drain(..).rev());
+                return true;
+            }
+        };
+        let Some(next) = from.pop() else { return false };
+        to.push(std::mem::replace(&mut self.current, next));
+        true
+    }
+}
+
 // Paths and text are shared between snapshots. A drag creates just one undo entry.
 #[derive(Default)]
 pub struct Board {
@@ -374,6 +420,32 @@ mod tests {
         b.begin(t, p(100., 100.), 0, 4., 1.);
         b.finish(p(200., 200.));
     }
+    #[test]
+    fn appending_from_the_middle_preserves_every_page_and_redo() {
+        let mut book = Pages::default();
+        assert!(!book.turn(PageTurn::Previous));
+        for i in 1..=3 {
+            if i > 1 {
+                book.turn(PageTurn::New);
+            }
+            book.current.begin(Tool::Number, p(10., 20.), i, 30., 1.);
+        }
+        book.turn(PageTurn::Previous);
+        book.current.undo();
+        assert_eq!(book.position(), (2, 3));
+        book.turn(PageTurn::New);
+        assert_eq!(book.position(), (4, 4));
+        assert!(!book.turn(PageTurn::Next) && !book.current.has_work() && book.has_work());
+        for i in (1..=3).rev() {
+            assert!(book.turn(PageTurn::Previous));
+            if i == 2 {
+                book.current.redo();
+            }
+            assert_eq!(book.current.items[0].color, i);
+            assert_eq!(book.current.next_number(), 2);
+        }
+    }
+
     #[test]
     fn snapping_reacts_to_shift_without_moving_the_pointer() {
         let mut b = Board::default();

@@ -1,5 +1,5 @@
 use crate::{
-    board::{Board, COLORS, Element, Pt, Tool},
+    board::{Board, COLORS, Element, PageTurn, Pages, Pt, Tool},
     capture::{self, Destination, Picture},
     cursor::Pointer,
     native::*,
@@ -35,10 +35,10 @@ pub struct Session {
     bar_drag: Option<BarDrag>,
     selection: Option<capture::Selection>,
     zoom: Option<ZoomSession>,
-    capture_notice: Option<String>,
+    notice: Option<String>,
     help_open: bool,
-    board: Board,
-    other_boards: HashMap<(i32, i32), Board>,
+    pages: Pages,
+    other_pages: HashMap<(i32, i32), Pages>,
     editor: Option<Editor>,
     flashes: Vec<Flash>,
     laser: LaserTrail,
@@ -58,7 +58,7 @@ const LASER_TIMER: usize = 3;
 const TRAIL_TIME: Duration = Duration::from_millis(220);
 const RESTACK: usize = 2;
 const SPACE_TIMER: usize = 5;
-const CAPTURE_NOTICE: usize = 4;
+const NOTICE_TIMER: usize = 4;
 const FLASH_LIFETIME: Duration = Duration::from_secs(3);
 const FADE_TIME: Duration = Duration::from_millis(600);
 const FRAME_TIME: Duration = Duration::from_millis(16);
@@ -198,11 +198,11 @@ impl Session {
             bar_drag: None,
             selection: None,
             zoom: None,
-            capture_notice: None,
+            notice: None,
             help_open: false,
             monitor,
-            board: Board::default(),
-            other_boards: HashMap::new(),
+            pages: Pages::default(),
+            other_pages: HashMap::new(),
             editor: None,
             flashes: vec![],
             laser: LaserTrail::default(),
@@ -226,14 +226,15 @@ impl Session {
         self.monitor.origin == monitor.origin
     }
     fn has_work(&self) -> bool {
-        self.board.has_work()
+        self.pages.has_work()
             || self.editor.as_ref().is_some_and(Editor::has_text)
-            || self.other_boards.values().any(Board::has_work)
+            || self.other_pages.values().any(Pages::has_work)
             || self.zoom.as_ref().is_some_and(|z| z.original.has_work())
     }
     fn warning(&self, next: Transition) -> Option<Question> {
         let zoom_work = self.zoom.is_some()
-            && (self.board.has_work() || self.editor.as_ref().is_some_and(Editor::has_text));
+            && (self.pages.current.has_work()
+                || self.editor.as_ref().is_some_and(Editor::has_text));
         match next {
             Transition::Stop => self.has_work().then_some(Question::Stop),
             Transition::Quit => self.has_work().then_some(Question::Quit),
@@ -270,7 +271,7 @@ impl Session {
         if self.holding_space {
             self.release_space()?;
         }
-        if self.board.dragging() || self.bar_drag.is_some() || self.selection.is_some() {
+        if self.pages.current.dragging() || self.bar_drag.is_some() || self.selection.is_some() {
             self.cancel_drag()?;
             self.paint_layer()?;
         }
@@ -404,9 +405,10 @@ impl Session {
         if !self.on_monitor(target) {
             let from = self.monitor.origin;
             let to = target.origin;
-            let next = self.other_boards.remove(&(to.x, to.y)).unwrap_or_default();
-            self.other_boards
-                .insert((from.x, from.y), std::mem::replace(&mut self.board, next));
+            let next = self.other_pages.remove(&(to.x, to.y)).unwrap_or_default();
+            self.other_pages
+                .insert((from.x, from.y), std::mem::replace(&mut self.pages, next));
+            self.notice = None;
             self.clear_flashes();
         }
         self.monitor = target;
@@ -417,7 +419,7 @@ impl Session {
         self.clear_flashes();
         self.zoom = Some(ZoomSession {
             view,
-            original: std::mem::take(&mut self.board),
+            original: std::mem::take(&mut self.pages.current),
             fixed: self.fixed,
             snap: self.snap,
             tool: self.tool,
@@ -428,7 +430,7 @@ impl Session {
     fn leave_zoom(&mut self) {
         if let Some(zoom) = self.zoom.take() {
             self.clear_flashes();
-            self.board = zoom.original;
+            self.pages.current = zoom.original;
             self.tool = zoom.tool;
             self.resume = zoom.tool;
             self.fixed = zoom.fixed;
@@ -449,7 +451,13 @@ impl Session {
             g.ink_transform(Some(&zoom.view));
         }
         let draw_ink = || -> Result<()> {
-            for item in self.board.items.iter().chain(&self.board.preview) {
+            for item in self
+                .pages
+                .current
+                .items
+                .iter()
+                .chain(&self.pages.current.preview)
+            {
                 g.element(item, 1.)?;
             }
             for flash in &self.flashes {
@@ -480,7 +488,7 @@ impl Session {
                 if self.help_open {
                     return crate::help::paint(g, self.monitor.scale);
                 }
-                if let Some(message) = &self.capture_notice {
+                if let Some(message) = &self.notice {
                     let s = self.monitor.scale;
                     let x = self.monitor.size.cx as f32 / 2.;
                     let width = g.measure(message, 14. * s, 1000.)?.X + 48. * s;
@@ -525,7 +533,7 @@ impl Session {
             color: self.color,
             heavy: self.heavy,
             storage: &self.storage,
-            board: &self.board,
+            pages: &self.pages,
         }
     }
     fn open_popup(&mut self, page: Page) -> Result<()> {
@@ -601,7 +609,7 @@ impl Session {
                 self.tool,
                 self.color,
                 self.heavy,
-                &self.board,
+                &self.pages.current,
                 self.mode(),
             )?;
         }
@@ -656,7 +664,7 @@ impl Session {
             self.stop_laser();
             self.paint_layer()?;
         }
-        self.board.cancel();
+        self.pages.current.cancel();
         if self.selection.take().is_some() {
             show(self.bar, self.normal);
         }
@@ -685,7 +693,7 @@ impl Session {
                     .max(gap),
             );
             let scale = self.ink_scale();
-            self.board.add_text(
+            self.pages.current.add_text(
                 self.ink_point(origin),
                 &text,
                 editor.size * scale,
@@ -784,7 +792,7 @@ impl Session {
             )?);
         } else {
             let scale = self.ink_scale();
-            self.board.begin(
+            self.pages.current.begin(
                 self.tool,
                 self.ink_point(point),
                 color,
@@ -795,8 +803,10 @@ impl Session {
                 self.paint_layer()?;
                 return self.paint_bar();
             }
-            if self.board.dragging() {
-                self.board.constrain(self.constrained(key_down(VK_SHIFT)));
+            if self.pages.current.dragging() {
+                self.pages
+                    .current
+                    .constrain(self.constrained(key_down(VK_SHIFT)));
                 unsafe {
                     SetCapture(self.ink);
                 }
@@ -806,10 +816,10 @@ impl Session {
         Ok(())
     }
     fn release(&mut self, point: Pt) -> Result<()> {
-        if !self.board.dragging() {
+        if !self.pages.current.dragging() {
             return Ok(());
         }
-        let flash = self.board.finish(self.ink_point(point));
+        let flash = self.pages.current.finish(self.ink_point(point));
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -929,7 +939,7 @@ impl Session {
         }
         self.cancel_drag()?;
         self.toolbar.hover = None;
-        self.capture_notice = None;
+        self.notice = None;
         self.selection = Some(capture::Selection {
             destination,
             drag: None,
@@ -989,12 +999,34 @@ impl Session {
         }
         Ok(true)
     }
-    fn notify_capture(&mut self, message: String) -> Result<()> {
-        if unsafe { SetTimer(Some(self.ink), CAPTURE_NOTICE, 1600, None) } != 0 {
-            self.capture_notice = Some(message);
-            self.paint_layer()?;
+    fn notify(&mut self, message: String) -> Result<()> {
+        if unsafe { SetTimer(Some(self.ink), NOTICE_TIMER, 1600, None) } != 0 {
+            self.notice = Some(message);
         }
-        Ok(())
+        self.paint_layer()
+    }
+    fn turn_page(&mut self, turn: PageTurn) -> Result<()> {
+        if !self.normal
+            || self.hidden
+            || self.holding_space
+            || self.help_open
+            || self.zoom.is_some()
+            || self.editor.is_some()
+            || self.selection.is_some()
+            || self.bar_drag.is_some()
+            || self.pages.current.dragging()
+            || self.confirming()
+            || !self.pages.can_turn(turn)
+        {
+            return Ok(());
+        }
+        self.close_popup()?;
+        self.cancel_drag()?;
+        self.clear_flashes();
+        self.pages.turn(turn);
+        let (index, total) = self.pages.position();
+        self.paint_bar()?;
+        self.notify(format!("필기 페이지  {index}/{total}"))
     }
     fn save_picture(&mut self, picture: &Picture) -> Result<Option<std::path::PathBuf>> {
         let Some(path) = self.storage.save_png(self.ink, picture)? else {
@@ -1037,11 +1069,11 @@ impl Session {
                 self.paint_layer()?;
             } else if destination == Destination::Clipboard {
                 picture.copy_to_clipboard(self.ink)?;
-                self.notify_capture("클립보드에 복사했습니다".into())?;
+                self.notify("클립보드에 복사했습니다".into())?;
             } else if let Some(path) = self.save_picture(&picture)? {
                 if self.storage.quick_save {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.notify_capture(format!("저장 완료  ·  {name}"))?;
+                    self.notify(format!("저장 완료  ·  {name}"))?;
                 } else {
                     show_saved_menu = true;
                 }
@@ -1073,6 +1105,9 @@ impl Session {
     }
     fn action(&mut self, btn: Button, point: Pt) -> Result<()> {
         use Button::*;
+        if let Turn(turn) = btn {
+            return self.turn_page(turn);
+        }
         if btn == ToolBtn(Tool::Cursor) {
             return self.select(Tool::Cursor);
         }
@@ -1138,7 +1173,7 @@ impl Session {
         }
         self.cancel_drag()?;
         match btn {
-            Menu(_) | Close | Help | QuickSave | Spotlight | LeaveSpot | SpotShape
+            Menu(_) | Turn(_) | Close | Help | QuickSave | Spotlight | LeaveSpot | SpotShape
             | SpotSize(_) | ZoomBy(_) | LeaveZoom | SaveAndLeave | Discard | Cancel => {
                 unreachable!()
             }
@@ -1151,7 +1186,7 @@ impl Session {
             }
             Resume => return self.select(self.resume),
             ResetNumber => {
-                self.board.reset_numbering();
+                self.pages.current.reset_numbering();
                 return self.select(Tool::Number);
             }
             Snap => self.snap = !self.snap,
@@ -1210,14 +1245,14 @@ impl Session {
                 }
             }
             Size => self.heavy = !self.heavy,
-            Undo => self.board.undo(),
-            Redo => self.board.redo(),
+            Undo => self.pages.current.undo(),
+            Redo => self.pages.current.redo(),
             Clear => {
-                self.board.clear();
+                self.pages.current.clear();
                 self.clear_flashes();
             }
             Capture | Copy => {
-                self.capture_notice = None;
+                self.notice = None;
                 self.paint_layer()?;
                 return self.capture(
                     None,
@@ -1238,7 +1273,7 @@ impl Session {
             || self.tool == Tool::Cursor
             || self.hidden
             || self.holding_space
-            || self.board.dragging()
+            || self.pages.current.dragging()
             || self.bar_drag.is_some()
             || self.editor.is_some()
             || self.selection.is_some()
@@ -1277,7 +1312,7 @@ impl Session {
             return self.start_space();
         }
         if key == VK_ESCAPE.0 {
-            if self.board.dragging() || self.bar_drag.is_some() {
+            if self.pages.current.dragging() || self.bar_drag.is_some() {
                 self.cancel_drag()?;
                 self.paint_layer()?;
             } else if self.zoom.is_some() {
@@ -1289,11 +1324,22 @@ impl Session {
             }
             return Ok(());
         }
-        if self.board.dragging() || self.bar_drag.is_some() {
+        if self.pages.current.dragging() || self.bar_drag.is_some() {
             return Ok(());
         }
         if key == VK_DELETE.0 {
             return self.action(Clear, Pt::default());
+        }
+        if key_down(VK_CONTROL)
+            && !key_down(VK_MENU)
+            && !key_down(VK_SHIFT)
+            && self.tool != Tool::Cursor
+        {
+            match VIRTUAL_KEY(key) {
+                VK_PRIOR => return self.turn_page(PageTurn::Previous),
+                VK_NEXT => return self.turn_page(PageTurn::Next),
+                _ => {}
+            }
         }
         if key > 127 {
             return Ok(());
@@ -1378,7 +1424,7 @@ impl Session {
     }
     fn toggle_help(&mut self) -> Result<()> {
         if !self.normal
-            || self.board.dragging()
+            || self.pages.current.dragging()
             || self.bar_drag.is_some()
             || self.selection.is_some()
             || self.editor.is_some()
@@ -1515,7 +1561,7 @@ impl Session {
             && self.editor.is_none()
             && self.selection.is_none()
             && self.bar_drag.is_none()
-            && !self.board.dragging()
+            && !self.pages.current.dragging()
         {
             if self.popup.is_some() && matches!(VIRTUAL_KEY(key), VK_CONTROL | VK_SHIFT) {
                 return Ok(true);
@@ -1616,15 +1662,18 @@ impl Session {
                 return Ok(true);
             }
             if kind == WM_MOUSEWHEEL && self.zoom.is_some() {
-                if !self.board.dragging() && self.selection.is_none() && self.editor.is_none() {
+                if !self.pages.current.dragging()
+                    && self.selection.is_none()
+                    && self.editor.is_none()
+                {
                     self.zoom_wheel(msg)?;
                 }
                 return Ok(true);
             }
             match kind {
                 WM_LBUTTONDOWN => self.begin(p)?,
-                WM_MOUSEMOVE if self.board.dragging() => {
-                    self.board.update(self.ink_point(p));
+                WM_MOUSEMOVE if self.pages.current.dragging() => {
+                    self.pages.current.update(self.ink_point(p));
                     self.paint_layer()?;
                 }
                 WM_LBUTTONUP => self.release(p)?,
@@ -1642,8 +1691,10 @@ impl Session {
                     }
                     self.paint_layer()?;
                 }
-                WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT.0 && self.board.dragging() => {
-                    self.board.constrain(self.constrained(kind == WM_KEYDOWN));
+                WM_KEYDOWN | WM_KEYUP if key == VK_SHIFT.0 && self.pages.current.dragging() => {
+                    self.pages
+                        .current
+                        .constrain(self.constrained(kind == WM_KEYDOWN));
                     self.paint_layer()?;
                 }
                 WM_KEYDOWN if self.tool != Tool::Cursor || self.bar_drag.is_some() => {
@@ -1653,15 +1704,17 @@ impl Session {
                 }
                 WM_TIMER if msg.wParam.0 == FADE_TIMER => self.update_flashes()?,
                 WM_TIMER if msg.wParam.0 == RESTACK => self.restack()?,
-                WM_TIMER if msg.wParam.0 == CAPTURE_NOTICE => {
+                WM_TIMER if msg.wParam.0 == NOTICE_TIMER => {
                     unsafe {
-                        let _ = KillTimer(Some(self.ink), CAPTURE_NOTICE);
+                        let _ = KillTimer(Some(self.ink), NOTICE_TIMER);
                     }
-                    self.capture_notice = None;
+                    self.notice = None;
                     self.paint_layer()?;
                 }
-                CAPTURE_LOST if self.board.dragging() && unsafe { GetCapture() } != hwnd => {
-                    self.board.cancel();
+                CAPTURE_LOST
+                    if self.pages.current.dragging() && unsafe { GetCapture() } != hwnd =>
+                {
+                    self.pages.current.cancel();
                     self.paint_layer()?;
                 }
                 _ => return Ok(false),
@@ -1680,7 +1733,7 @@ impl Drop for Session {
         let _ = self.cancel_drag();
         self.clear_flashes();
         unsafe {
-            let _ = KillTimer(Some(self.ink), CAPTURE_NOTICE);
+            let _ = KillTimer(Some(self.ink), NOTICE_TIMER);
             let _ = KillTimer(Some(self.ink), RESTACK);
             let restore = GetForegroundWindow() == self.ink;
             show(self.bar, false);
@@ -1706,18 +1759,18 @@ mod tests {
         s.color = 2;
         s.heavy = true;
         let p = Pt::new(120., 130.);
-        s.board.begin(Tool::Pen, p, 0, 4., 1.);
+        s.pages.current.begin(Tool::Pen, p, 0, 4., 1.);
         s.start_space()?;
-        assert!(s.board.dragging() && !s.holding_space);
-        s.board.finish(p);
+        assert!(s.pages.current.dragging() && !s.holding_space);
+        s.pages.current.finish(p);
         s.start_space()?;
         s.start_space()?;
         assert!(s.holding_space);
         s.release_space()?;
         assert!(!s.holding_space && s.on_monitor(display));
         assert_eq!((s.tool, s.color, s.heavy), (Tool::Marker, 2, true));
-        s.board.undo();
-        assert!(s.board.items.is_empty());
+        s.pages.current.undo();
+        assert!(s.pages.current.items.is_empty());
         s.start_space()?;
         s.toggle_visibility()?;
         s.release_space()?;
@@ -1736,8 +1789,8 @@ mod tests {
         let mut s = Session::new(ink, bar, Tool::Number, left)?;
         let p = Pt::new(100., 100.);
         s.begin(p)?;
-        assert_eq!(s.board.next_number(), 2);
-        assert_eq!(s.board.items[0].size, 51.);
+        assert_eq!(s.pages.current.next_number(), 2);
+        assert_eq!(s.pages.current.items[0].size, 51.);
         assert!(
             s.layer
                 .bitmap
@@ -1748,14 +1801,14 @@ mod tests {
                 .any(|px| px[3] == 255)
         );
         s.switch_monitor(right)?;
-        assert_eq!(s.board.next_number(), 1);
+        assert_eq!(s.pages.current.next_number(), 1);
         s.begin(p)?;
         s.begin(Pt::new(200., 200.))?;
         s.switch_monitor(left)?;
-        assert_eq!(s.board.next_number(), 2);
-        s.board.reset_numbering();
+        assert_eq!(s.pages.current.next_number(), 2);
+        s.pages.current.reset_numbering();
         s.switch_monitor(right)?;
-        assert_eq!(s.board.next_number(), 3);
+        assert_eq!(s.pages.current.next_number(), 3);
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
@@ -1788,12 +1841,12 @@ mod tests {
         s.action(Button::Fixed(Tool::Ellipse), p)?;
         s.begin(p)?;
         s.release(Pt::new(180., 130.))?;
-        let crate::board::Shape::Ellipse(a, b) = s.board.items[0].shape else {
+        let crate::board::Shape::Ellipse(a, b) = s.pages.current.items[0].shape else {
             panic!()
         };
         assert_eq!((b.X - a.X).abs(), (b.Y - a.Y).abs());
         s.key(VK_ESCAPE.0)?;
-        assert!(s.tool == Tool::Cursor && !s.finished && s.board.can_undo());
+        assert!(s.tool == Tool::Cursor && !s.finished && s.pages.current.can_undo());
         s.action(Button::Help, p)?;
         assert!(s.help_open);
         s.process(&MSG {
@@ -1934,9 +1987,9 @@ mod tests {
         assert!(s.storage.quick_save && s.storage.recent.is_none());
         s.action(Button::Capture, Pt::default())?;
         let full = s.storage.recent.clone().unwrap();
-        assert!(s.popup.is_none() && s.capture_notice.is_some());
+        assert!(s.popup.is_none() && s.notice.is_some());
         s.action(Button::SaveArea, Pt::default())?;
-        assert!(s.capture_notice.is_none());
+        assert!(s.notice.is_none());
         s.end_selection(Some(RECT {
             left: 11,
             top: 20,
@@ -1945,7 +1998,7 @@ mod tests {
         }))?;
         let area = s.storage.recent.clone().unwrap();
         assert_ne!(full, area);
-        assert!(s.popup.is_none() && s.capture_notice.is_some());
+        assert!(s.popup.is_none() && s.notice.is_some());
         for (path, dimensions) in [(&full, (900, 600)), (&area, (50, 30))] {
             assert_eq!(path.parent(), Some(folder.as_path()));
             assert!(
@@ -2030,7 +2083,7 @@ mod tests {
         s.spotlight_input(&m, center)?;
         assert_eq!(s.spotlight.as_ref().unwrap().radius, 96.);
         s.toggle_spotlight()?;
-        assert!(s.spotlight.is_none() && !s.board.can_undo());
+        assert!(s.spotlight.is_none() && !s.pages.current.can_undo());
         assert!(alpha(&s, 20, 20) < 3);
         drop(s);
         unsafe { DestroyWindow(ink)? };
@@ -2064,7 +2117,7 @@ mod tests {
             s.normal = normal;
             for x in [40., 90.] {
                 let p = Pt::new(x, 50.);
-                s.board.begin(s.tool, p, COLORS[0], s.width(), 1.);
+                s.pages.current.begin(s.tool, p, COLORS[0], s.width(), 1.);
                 s.release(p)?;
                 assert_eq!(s.tool, Tool::Quick);
             }
@@ -2084,7 +2137,7 @@ mod tests {
             assert_eq!(s.flashes.len(), 1);
             s.flashes[0].expires = Instant::now();
             s.update_flashes()?;
-            assert!(s.flashes.is_empty() && !s.finished && !s.board.can_undo());
+            assert!(s.flashes.is_empty() && !s.finished && !s.pages.current.can_undo());
             assert_eq!(s.tool, Tool::Quick);
         }
         unsafe { DestroyWindow(ink)? };
@@ -2097,8 +2150,8 @@ mod tests {
         let bar = window(w!("YeogiPen.TestZoomBar"), Some(ink))?;
         let mut s = Session::new(ink, bar, Tool::Marker, monitor(-900, -50, 900, 600, 1.5))?;
         let p = Pt::new(180., 120.);
-        s.board.begin(Tool::Pen, p, 0, 4., 1.);
-        s.board.finish(p);
+        s.pages.current.begin(Tool::Pen, p, 0, 4., 1.);
+        s.pages.current.finish(p);
         let mut rgb = [255, 0, 0].repeat(30 * 10);
         s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 30, cy: 10 }, &rgb)?);
         rgb.fill(0);
@@ -2120,8 +2173,132 @@ mod tests {
         m.message = WM_KEYDOWN;
         m.wParam = WPARAM(VK_ESCAPE.0 as usize);
         s.process(&m)?;
-        assert!(s.zoom.is_none() && !s.finished && s.board.can_undo());
+        assert!(s.zoom.is_none() && !s.finished && s.pages.current.can_undo());
         assert_eq!(s.tool, Tool::Marker);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn independent_pages_round_trip_on_two_displays() -> Result<()> {
+        let left = monitor(-900, 0, 900, 600, 1.);
+        let right = monitor(0, 0, 1000, 700, 1.5);
+        verify_pages(left, right)
+    }
+
+    #[test]
+    #[ignore = "실제 배율이 다른 두 모니터가 필요합니다"]
+    fn physical_monitor_pages() -> Result<()> {
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let a = Monitor::at_point(POINT::default())?;
+        let b = [(-1, 0), (a.size.cx, 0), (0, -1), (0, a.size.cy)]
+            .into_iter()
+            .filter_map(|(x, y)| Monitor::at_point(POINT { x, y }).ok())
+            .find(|m| m.scale != a.scale)
+            .expect("인접 모니터의 배율이 다릅니다");
+        println!("{a:?} / {b:?}");
+        verify_pages(a, b)
+    }
+    fn verify_pages(a: Monitor, b: Monitor) -> Result<()> {
+        let ink = window(w!("YeogiPen.TestPages"), None)?;
+        let bar = window(w!("YeogiPen.TestPagesBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Number, a)?;
+        let p = Pt::new(200., 210.);
+        s.action(Button::Collapse, p)?;
+        for (display, count, color) in [(a, 1, 0), (b, 4, 1)] {
+            s.select_on(Tool::Number, display)?;
+            s.color = color;
+            for page in 0..3 {
+                if page > 0 {
+                    s.action(Button::Turn(PageTurn::New), p)?;
+                }
+                for _ in 0..count + page {
+                    s.begin(p)?;
+                }
+                s.pages.current.clear();
+                s.pages.current.undo();
+            }
+        }
+        for _ in 0..20 {
+            for (display, count, color) in [(a, 1, 0), (b, 4, 1)] {
+                s.switch_monitor(display)?;
+                assert_eq!(s.pages.position(), (3, 3));
+                s.turn_page(PageTurn::Previous)?;
+                assert_eq!(s.pages.position(), (2, 3));
+                assert!(s.pages.current.can_redo() && s.toolbar.collapsed());
+                assert_eq!(s.pages.current.next_number(), count + 2);
+                assert!(
+                    s.pages
+                        .current
+                        .items
+                        .iter()
+                        .all(|item| item.color == COLORS[color])
+                );
+                s.turn_page(PageTurn::Next)?;
+                assert_eq!(s.pages.current.next_number(), count + 3);
+                assert_eq!(s.layer.bitmap.size, display.size);
+                assert!(
+                    s.layer.bitmap.pixels()[(210 * display.size.cx as usize + 200) * 4 + 3] > 200
+                );
+            }
+        }
+        s.turn_page(PageTurn::New)?;
+        assert!(s.pages.current.items.is_empty() && s.has_work());
+        assert!(s.layer.bitmap.pixels()[(210 * b.size.cx as usize + 200) * 4 + 3] <= 1);
+        drop(s);
+        unsafe { DestroyWindow(ink)? };
+        Ok(())
+    }
+
+    #[test]
+    fn page_shortcuts_respect_focus_and_menu_bounds() -> Result<()> {
+        let ink = window(w!("YeogiPen.TestPageKeys"), None)?;
+        let bar = window(w!("YeogiPen.TestPageKeysBar"), Some(ink))?;
+        let mut s = Session::new(ink, bar, Tool::Quick, monitor(-900, 0, 900, 600, 1.))?;
+        s.normal = true;
+        let p = Pt::new(70., 120.);
+        s.open_popup(Page::Notebook)?;
+        let panel = s.popup.as_ref().unwrap();
+        assert_eq!(panel.hit(p), None);
+        assert_eq!(panel.hit(Pt::new(70., 160.)), None);
+        assert_eq!(
+            panel.hit(Pt::new(70., 204.)),
+            Some(Button::Turn(PageTurn::New))
+        );
+        s.action(Button::Turn(PageTurn::New), p)?;
+        s.begin(p)?;
+        s.release(p)?;
+        assert!(!s.flashes.is_empty());
+        let mut old = [0; 256];
+        unsafe {
+            GetKeyboardState(&mut old)?;
+        }
+        let mut keys = [0; 256];
+        keys[VK_CONTROL.0 as usize] = 0x80;
+        unsafe { SetKeyboardState(&keys)? };
+        let key = |k: VIRTUAL_KEY| MSG {
+            hwnd: ink,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(k.0 as usize),
+            ..Default::default()
+        };
+        s.process(&key(VK_PRIOR))?;
+        assert!(s.flashes.is_empty() && s.tool == Tool::Quick);
+        assert_eq!(s.pages.position(), (1, 2));
+        s.toggle_pause()?;
+        s.process(&key(VK_NEXT))?;
+        assert_eq!(s.pages.position(), (1, 2));
+        s.toggle_pause()?;
+        s.process(&key(VK_NEXT))?;
+        assert_eq!(s.pages.position(), (2, 2));
+        s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[0; 18])?);
+        s.process(&key(VK_PRIOR))?;
+        assert_eq!(s.pages.position(), (2, 2));
+        unsafe { SetKeyboardState(&old)? };
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
@@ -2158,11 +2335,11 @@ mod tests {
         })?;
         assert!(s.editor.as_ref().unwrap().has_text() && !s.confirming());
         s.commit_text()?;
-        s.board.clear();
+        s.pages.current.clear();
         assert!(s.has_work());
-        s.board.undo();
-        s.board.undo();
-        assert!(s.board.items.is_empty() && s.board.can_redo());
+        s.pages.current.undo();
+        s.pages.current.undo();
+        assert!(s.pages.current.items.is_empty() && s.pages.current.can_redo());
         s.switch_monitor(b)?;
         s.toggle_visibility()?;
         s.request_stop(false)?;
@@ -2170,8 +2347,8 @@ mod tests {
         s.answer(Button::Cancel)?;
         assert!(s.hidden && !s.finished && !s.confirming());
         s.switch_monitor(a)?;
-        s.board.redo();
-        assert_eq!(s.board.items.len(), 1);
+        s.pages.current.redo();
+        assert_eq!(s.pages.current.items.len(), 1);
         s.request_stop(false)?;
         s.answer(Button::Discard)?;
         assert!(s.finished);
@@ -2189,7 +2366,7 @@ mod tests {
         let b = monitor(-900, 0, 900, 600, 1.5);
         let mut s = Session::new(ink, bar, Tool::Pen, a)?;
         let p = Pt::new(120., 130.);
-        s.board.add_text(p, "원본", 24., 0, p);
+        s.pages.current.add_text(p, "원본", 24., 0, p);
         s.enter_zoom(Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[32; 18])?);
         assert_eq!(s.warning(Transition::FinishZoom), None);
         assert_eq!(s.warning(Transition::Stop), Some(Question::Stop));
@@ -2209,9 +2386,9 @@ mod tests {
         fs::write(&config, "폴더가 아닌 파일").unwrap();
         s.storage.quick_save = true;
         assert!(s.save_zoom().is_err());
-        assert!(s.zoom.is_some() && s.board.can_undo() && s.on_monitor(a));
+        assert!(s.zoom.is_some() && s.pages.current.can_undo() && s.on_monitor(a));
         s.storage.folder = root.clone();
-        s.capture_notice = Some("이 메시지는 저장에서 제외".into());
+        s.notice = Some("이 메시지는 저장에서 제외".into());
         s.select_on(Tool::Pen, b)?;
         assert!(s.confirming() && s.on_monitor(a));
         s.answer(Button::SaveAndLeave)?;
@@ -2238,7 +2415,7 @@ mod tests {
         let bar = window(w!("YeogiPen.TestZoomDrawBar"), Some(ink))?;
         let mut s = Session::new(ink, bar, Tool::Marker, monitor(0, 0, 900, 600, 1.))?;
         let a = Pt::new(200., 200.);
-        s.board.add_text(a, "원본", 26., COLORS[2], a);
+        s.pages.current.add_text(a, "원본", 26., COLORS[2], a);
         let make_view = |s: &Session| Zoom::new(&s.layer, SIZE { cx: 3, cy: 2 }, &[0; 18]);
         s.enter_zoom(make_view(&s)?);
         let space = MSG {
@@ -2252,7 +2429,7 @@ mod tests {
         s.heavy = true;
         s.begin(a)?;
         s.release(a)?;
-        assert!(s.board.can_undo());
+        assert!(s.pages.current.can_undo());
         s.zoom.as_mut().unwrap().view.wheel(1., Pt::default());
         s.paint_layer()?;
         let moved = Pt::new(240., 240.);
@@ -2261,17 +2438,17 @@ mod tests {
         s.tool = Tool::Move;
         s.begin(moved)?;
         s.release(moved + Pt::new(60., 0.))?;
-        assert!((s.board.items[0].offset.X - 50.).abs() < 0.01);
-        s.board.clear();
-        s.board.undo();
-        s.board.undo();
-        s.board.undo();
-        assert!(s.board.items.is_empty() && !s.board.can_undo());
-        s.board.redo();
+        assert!((s.pages.current.items[0].offset.X - 50.).abs() < 0.01);
+        s.pages.current.clear();
+        s.pages.current.undo();
+        s.pages.current.undo();
+        s.pages.current.undo();
+        assert!(s.pages.current.items.is_empty() && !s.pages.current.can_undo());
+        s.pages.current.redo();
         s.tool = Tool::Pen;
         s.begin(a)?;
         s.key(VK_ESCAPE.0)?;
-        assert!(s.zoom.is_some() && !s.board.dragging());
+        assert!(s.zoom.is_some() && !s.pages.current.dragging());
         s.key(VK_ESCAPE.0)?;
         assert!(s.confirming() && s.zoom.is_some());
         s.answer(Button::Cancel)?;
@@ -2279,14 +2456,14 @@ mod tests {
         s.action(Button::LeaveZoom, Pt::default())?;
         s.answer(Button::Discard)?;
         assert_eq!(s.tool, Tool::Marker);
-        assert!(!s.heavy && s.zoom.is_none() && s.board.items[0].color == COLORS[2]);
+        assert!(!s.heavy && s.zoom.is_none() && s.pages.current.items[0].color == COLORS[2]);
         s.enter_zoom(make_view(&s)?);
-        assert!(s.board.items.is_empty());
+        assert!(s.pages.current.items.is_empty());
         s.switch_monitor(monitor(-900, 0, 900, 600, 1.5))?;
-        assert!(s.zoom.is_none() && s.board.items.is_empty());
+        assert!(s.zoom.is_none() && s.pages.current.items.is_empty());
         s.switch_monitor(monitor(0, 0, 900, 600, 1.))?;
-        s.board.undo();
-        assert!(s.board.items.is_empty() && s.board.can_redo());
+        s.pages.current.undo();
+        assert!(s.pages.current.items.is_empty() && s.pages.current.can_redo());
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
@@ -2299,7 +2476,7 @@ mod tests {
         let display = monitor(-32000, -32000, 800, 600, 1.5);
         let mut s = Session::new(ink, bar, Tool::Marker, display)?;
         let p = Pt::new(40., 50.);
-        s.board.add_text(p, "예시", 24., COLORS[0], p);
+        s.pages.current.add_text(p, "예시", 24., COLORS[0], p);
         s.start_selection(Destination::Png)?;
         let msg = MSG {
             hwnd: ink,
@@ -2311,9 +2488,9 @@ mod tests {
         assert!(s.selection.is_none());
         s.start_selection(Destination::Clipboard)?;
         assert!(s.process(&msg)?);
-        assert!(s.capture_notice.is_none());
-        assert!(s.selection.is_none() && !s.finished && s.board.can_undo());
-        assert_eq!(s.board.items.len(), 1);
+        assert!(s.notice.is_none());
+        assert!(s.selection.is_none() && !s.finished && s.pages.current.can_undo());
+        assert_eq!(s.pages.current.items.len(), 1);
         assert_eq!(s.tool, Tool::Marker);
         drop(s);
         unsafe { DestroyWindow(ink)? };
@@ -2331,17 +2508,18 @@ mod tests {
         s.heavy = true;
         s.action(Button::Collapse, Pt::default())?;
         assert!(s.toolbar.collapsed());
-        s.board
+        s.pages
+            .current
             .begin(s.tool, Pt::new(50., 50.), COLORS[s.color], s.width(), 1.);
         s.release(Pt::new(100., 50.))?;
         s.switch_monitor(left)?;
-        assert!(s.toolbar.collapsed() && s.board.items.is_empty());
+        assert!(s.toolbar.collapsed() && s.pages.current.items.is_empty());
         s.switch_monitor(center)?;
         assert!(s.toolbar.collapsed());
         s.action(Button::Collapse, Pt::default())?;
         assert!(!s.toolbar.collapsed() && !s.finished);
         assert_eq!((s.tool, s.color, s.heavy), (Tool::Marker, 1, true));
-        assert!(s.board.can_undo() && s.board.items[0].marker);
+        assert!(s.pages.current.can_undo() && s.pages.current.items[0].marker);
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())
@@ -2355,18 +2533,18 @@ mod tests {
         let mut s = Session::new(ink, bar, Tool::Cursor, left)?;
         let p = Pt::new(60., 60.);
         for color in [COLORS[0], COLORS[1]] {
-            s.board.add_text(p, "필기", 24., color, p);
+            s.pages.current.add_text(p, "필기", 24., color, p);
         }
-        s.board.undo();
+        s.pages.current.undo();
         s.toolbar.toggle(left.work)?;
         s.toggle_visibility()?;
         assert!(s.hidden && !s.finished);
         s.toggle_visibility()?;
         assert!(!s.hidden && s.toolbar.collapsed() && s.on_monitor(left));
-        assert_eq!(s.board.items.len(), 1);
-        assert!(s.board.can_undo() && s.board.can_redo());
-        s.board.redo();
-        assert_eq!(s.board.items.len(), 2);
+        assert_eq!(s.pages.current.items.len(), 1);
+        assert!(s.pages.current.can_undo() && s.pages.current.can_redo());
+        s.pages.current.redo();
+        assert_eq!(s.pages.current.items.len(), 2);
         s.toggle_visibility()?;
         assert!(!unsafe { IsWindowVisible(ink).as_bool() || IsWindowVisible(bar).as_bool() });
         drop(s);
@@ -2382,8 +2560,8 @@ mod tests {
         let mut s = Session::new(ink, bar, Tool::Marker, display)?;
         s.toolbar.toggle(display.work)?;
         let p = Pt::new(60., 60.);
-        s.board.begin(Tool::Pen, p, 0, 4., 1.);
-        s.board.finish(p);
+        s.pages.current.begin(Tool::Pen, p, 0, 4., 1.);
+        s.pages.current.finish(p);
         s.paint_layer()?;
         let before = s.layer.bitmap.pixels().to_vec();
         let mut m = MSG {
@@ -2398,12 +2576,12 @@ mod tests {
         s.process(&m)?;
         m.message = WM_LBUTTONDOWN;
         s.process(&m)?;
-        assert!(s.board.items.len() == 1 && !s.board.dragging());
+        assert!(s.pages.current.items.len() == 1 && !s.pages.current.dragging());
         m.message = WM_KEYDOWN;
         m.wParam = WPARAM(VK_ESCAPE.0 as usize);
         s.process(&m)?;
         assert!(!s.help_open && !s.finished && s.toolbar.collapsed());
-        assert!(s.layer.bitmap.pixels() == before && s.board.can_undo());
+        assert!(s.layer.bitmap.pixels() == before && s.pages.current.can_undo());
         assert_eq!(s.tool, Tool::Marker);
         m.wParam = WPARAM(VK_F1.0 as usize);
         s.process(&m)?;
@@ -2422,27 +2600,30 @@ mod tests {
         let bar = window(w!("YeogiPen.TestBar"), Some(ink))?;
         let mut s = Session::new(ink, bar, Tool::Pen, center)?;
         let p = Pt::new(120., 90.);
-        s.board.begin(Tool::Pen, p, COLORS[1], s.width(), 1.);
-        s.board.finish(p);
+        s.pages
+            .current
+            .begin(Tool::Pen, p, COLORS[1], s.width(), 1.);
+        s.pages.current.finish(p);
         let dc = s.layer.bitmap.dc;
         s.switch_monitor(right)?;
         assert_eq!(s.layer.bitmap.dc, dc);
-        assert!(s.board.items.is_empty() && !s.board.can_undo());
-        s.board
+        assert!(s.pages.current.items.is_empty() && !s.pages.current.can_undo());
+        s.pages
+            .current
             .add_text(p, "오른쪽", 24., COLORS[2], Pt::new(85., 30.));
-        s.board.undo();
+        s.pages.current.undo();
         s.switch_monitor(left)?;
         assert_eq!(s.layer.bitmap.size, left.size);
         assert_eq!(s.width(), 6.);
-        assert!(!s.board.can_redo());
+        assert!(!s.pages.current.can_redo());
         s.switch_monitor(center)?;
         assert_eq!(s.width(), 4.);
-        assert_eq!(s.board.items[0].color, COLORS[1]);
-        s.board.undo();
-        assert!(s.board.items.is_empty());
+        assert_eq!(s.pages.current.items[0].color, COLORS[1]);
+        s.pages.current.undo();
+        assert!(s.pages.current.items.is_empty());
         s.switch_monitor(right)?;
-        s.board.redo();
-        assert_eq!(s.board.items[0].color, COLORS[2]);
+        s.pages.current.redo();
+        assert_eq!(s.pages.current.items[0].color, COLORS[2]);
         drop(s);
         unsafe { DestroyWindow(ink)? };
         Ok(())

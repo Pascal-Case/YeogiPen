@@ -21,7 +21,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("1 ~ 5", "빨강  ·  파랑  ·  노랑  ·  검정  ·  흰색"),
     ("B", "굵기 전환"),
     ("Ctrl+Z  ·  Ctrl+Y", "실행 취소  ·  다시 실행"),
-    ("Delete", "현재 화면 모두 지우기"),
+    ("Delete", "현재 페이지 모두 지우기"),
     ("Esc", "작업 취소  ·  확대 해제  ·  일시정지"),
 ];
 const PRESENT: &[(&str, &str)] = &[
@@ -31,8 +31,8 @@ const PRESENT: &[(&str, &str)] = &[
     ("S", "스포트라이트  ·  우클릭 모양  ·  휠 크기"),
     ("Z", "영역 확대  ·  끝낼 때 확대 필기 저장 선택"),
     ("Ctrl+S / Ctrl+C", "현재 화면 PNG 저장  ·  복사"),
-    ("Ctrl+Shift+S", "선택 영역 저장"),
-    ("Ctrl+Shift+C", "선택 영역 복사"),
+    ("Ctrl+Shift+S / C", "선택 영역 저장 / 복사"),
+    ("Ctrl+PgUp / PgDn", "이전 / 다음 페이지  ·  더보기에서 추가"),
 ];
 const GLOBAL: &[(&str, &str)] = &[
     ("Ctrl+Alt+V", "여기펜 사용  ·  대기"),
